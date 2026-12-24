@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
@@ -78,7 +78,10 @@ impl RecordedReplies {
 
     /// All text reply bodies in order.
     pub fn texts(&self) -> Vec<&str> {
-        self.items.iter().filter_map(RecordedReply::as_text).collect()
+        self.items
+            .iter()
+            .filter_map(RecordedReply::as_text)
+            .collect()
     }
 
     /// The first text reply, if any.
@@ -380,7 +383,11 @@ impl MockIrisServer {
 
     /// Seed reactions for a log ID.
     pub fn seed_reactions(&self, log_id: i64, reactions: Vec<Reaction>) {
-        self.state.lock().unwrap().reactions.insert(log_id, reactions);
+        self.state
+            .lock()
+            .unwrap()
+            .reactions
+            .insert(log_id, reactions);
     }
 
     /// Mark an existing log ID as deleted by `"writer"` or `"admin"`.
@@ -628,7 +635,8 @@ async fn handle_connection(
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().unwrap_or(0);
-            } else if k.eq_ignore_ascii_case("upgrade") && v.trim().eq_ignore_ascii_case("websocket")
+            } else if k.eq_ignore_ascii_case("upgrade")
+                && v.trim().eq_ignore_ascii_case("websocket")
             {
                 is_ws_upgrade = true;
             }
@@ -735,7 +743,11 @@ fn route_http(
         ("POST", "/reply") => {
             let room_id = json_body
                 .get("room")
-                .and_then(|v| v.as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| v.as_i64()))
+                .and_then(|v| {
+                    v.as_str()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .or_else(|| v.as_i64())
+                })
                 .unwrap_or(0);
             let reply_type = json_body
                 .get("type")
@@ -743,9 +755,11 @@ fn route_http(
                 .unwrap_or("text")
                 .to_owned();
             let data = json_body.get("data").cloned().unwrap_or(Value::Null);
-            let thread_id = json_body
-                .get("threadId")
-                .and_then(|v| v.as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| v.as_i64()));
+            let thread_id = json_body.get("threadId").and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .or_else(|| v.as_i64())
+            });
 
             state.lock().unwrap().replies.push(RecordedReply {
                 room_id,
@@ -753,7 +767,10 @@ fn route_http(
                 data,
                 thread_id,
             });
-            (200, json!({"success": true, "message": "Enqueued"}).to_string())
+            (
+                200,
+                json!({"success": true, "message": "Enqueued"}).to_string(),
+            )
         }
 
         ("GET", "/config") => {
@@ -766,10 +783,8 @@ fn route_http(
             let mut st = state.lock().unwrap();
             match key {
                 "endpoint" => {
-                    st.config.web_server_endpoint = json_body["endpoint"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned();
+                    st.config.web_server_endpoint =
+                        json_body["endpoint"].as_str().unwrap_or("").to_owned();
                 }
                 "botname" => {
                     st.config.bot_name = json_body["botname"].as_str().unwrap_or("").to_owned();
@@ -804,8 +819,7 @@ fn route_http(
                     st.config.enable_extension = json_body["enable"].as_bool().unwrap_or(false);
                 }
                 "systemevents" => {
-                    st.config.include_system_events =
-                        json_body["enable"].as_bool().unwrap_or(true);
+                    st.config.include_system_events = json_body["enable"].as_bool().unwrap_or(true);
                 }
                 _ => {
                     return (
@@ -815,7 +829,10 @@ fn route_http(
                     );
                 }
             }
-            (200, json!({"success": true, "message": "success"}).to_string())
+            (
+                200,
+                json!({"success": true, "message": "success"}).to_string(),
+            )
         }
 
         ("GET", "/aot") => (
@@ -834,7 +851,10 @@ fn route_http(
 
         ("POST", "/decrypt") => {
             let ct = json_body["b64_ciphertext"].as_str().unwrap_or("");
-            (200, json!({"plain_text": format!("decrypted:{ct}")}).to_string())
+            (
+                200,
+                json!({"plain_text": format!("decrypted:{ct}")}).to_string(),
+            )
         }
 
         ("POST", "/query") => {
@@ -987,7 +1007,7 @@ fn route_http(
                         .as_str()
                         .and_then(|s| s.parse::<i64>().ok())
                         .unwrap_or(0);
-                    cid == room_id && before.map_or(true, |b| id < b)
+                    cid == room_id && before.is_none_or(|b| id < b)
                 })
                 .cloned()
                 .collect();
@@ -1014,20 +1034,20 @@ fn route_http(
             let id_str = &p["/chat/".len()..p.len() - "/deleted".len()];
             let id = id_str.parse::<i64>().unwrap_or(0);
             let st = state.lock().unwrap();
-            let found = st.deleted_map.iter().find_map(|(&orig_id, (who, marker_id))| {
-                if orig_id == id || *marker_id == id {
-                    Some((orig_id, who.clone(), *marker_id))
-                } else {
-                    None
-                }
-            });
+            let found = st
+                .deleted_map
+                .iter()
+                .find_map(|(&orig_id, (who, marker_id))| {
+                    if orig_id == id || *marker_id == id {
+                        Some((orig_id, who.clone(), *marker_id))
+                    } else {
+                        None
+                    }
+                });
             match found {
                 Some((orig_id, who, marker_id)) => {
                     let orig = st.chat_logs.iter().find(|ev| {
-                        ev.raw["id"]
-                            .as_str()
-                            .and_then(|s| s.parse::<i64>().ok())
-                            == Some(orig_id)
+                        ev.raw["id"].as_str().and_then(|s| s.parse::<i64>().ok()) == Some(orig_id)
                     });
                     (
                         200,
@@ -1059,10 +1079,7 @@ fn route_http(
                 [id_s] => {
                     let id = id_s.parse::<i64>().unwrap_or(0);
                     let found = st.chat_logs.iter().find(|ev| {
-                        ev.raw["id"]
-                            .as_str()
-                            .and_then(|s| s.parse::<i64>().ok())
-                            == Some(id)
+                        ev.raw["id"].as_str().and_then(|s| s.parse::<i64>().ok()) == Some(id)
                     });
                     match found {
                         Some(ev) => (200, json!({"payload": ev}).to_string()),
@@ -1072,16 +1089,11 @@ fn route_http(
                         ),
                     }
                 }
-                [id_s, dir, n_s]
-                    if matches!(*dir, "prev" | "before" | "next" | "after") =>
-                {
+                [id_s, dir, n_s] if matches!(*dir, "prev" | "before" | "next" | "after") => {
                     let id = id_s.parse::<i64>().unwrap_or(0);
                     let n = n_s.parse::<usize>().unwrap_or(1);
                     let pos = st.chat_logs.iter().position(|ev| {
-                        ev.raw["id"]
-                            .as_str()
-                            .and_then(|s| s.parse::<i64>().ok())
-                            == Some(id)
+                        ev.raw["id"].as_str().and_then(|s| s.parse::<i64>().ok()) == Some(id)
                     });
                     let target = pos.and_then(|idx| {
                         let room_id = st.chat_logs[idx].raw["chat_id"].as_str().unwrap_or("");
@@ -1091,10 +1103,7 @@ fn route_http(
                             .filter(|ev| ev.raw["chat_id"].as_str() == Some(room_id))
                             .collect();
                         let rpos = same_room.iter().position(|ev| {
-                            ev.raw["id"]
-                                .as_str()
-                                .and_then(|s| s.parse::<i64>().ok())
-                                == Some(id)
+                            ev.raw["id"].as_str().and_then(|s| s.parse::<i64>().ok()) == Some(id)
                         })?;
                         if matches!(*dir, "prev" | "before") {
                             rpos.checked_sub(n).and_then(|i| same_room.get(i)).copied()
@@ -1110,7 +1119,10 @@ fn route_http(
                         ),
                     }
                 }
-                _ => (404, json!({"success": false, "message": "not found"}).to_string()),
+                _ => (
+                    404,
+                    json!({"success": false, "message": "not found"}).to_string(),
+                ),
             }
         }
 
@@ -1124,7 +1136,7 @@ fn route_http(
                 .iter()
                 .filter(|ev| {
                     let text_match = ev.msg.contains(q);
-                    let room_ok = room_filter.map_or(true, |rid| {
+                    let room_ok = room_filter.is_none_or(|rid| {
                         ev.raw["chat_id"]
                             .as_str()
                             .and_then(|s| s.parse::<i64>().ok())
@@ -1220,40 +1232,40 @@ fn eval_mock_sql(st: &MockState, sql: &str, bind: &[Value]) -> Vec<QueryRow> {
             .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
     });
 
-    if lower.contains("from chat_rooms") && lower.contains("select type") {
-        if let Some(room) = first_id.and_then(|id| st.rooms.get(&id)) {
-            let mut row = QueryRow::new();
-            row.insert("type".into(), Some(room.room_type.clone()));
-            return vec![row];
-        }
+    if lower.contains("from chat_rooms")
+        && lower.contains("select type")
+        && let Some(room) = first_id.and_then(|id| st.rooms.get(&id))
+    {
+        let mut row = QueryRow::new();
+        row.insert("type".into(), Some(room.room_type.clone()));
+        return vec![row];
     }
 
-    if lower.contains("link_member_type") {
-        if let Some(user) = first_id.and_then(|id| st.users.get(&id)) {
-            if let Some(mt) = user.link_member_type {
-                let mut row = QueryRow::new();
-                row.insert("link_member_type".into(), Some(mt.to_string()));
-                return vec![row];
-            }
-        }
+    if lower.contains("link_member_type")
+        && let Some(user) = first_id.and_then(|id| st.users.get(&id))
+        && let Some(mt) = user.link_member_type
+    {
+        let mut row = QueryRow::new();
+        row.insert("link_member_type".into(), Some(mt.to_string()));
+        return vec![row];
     }
 
-    if lower.contains("profile_image_url") {
-        if let Some(user) = first_id.and_then(|id| st.users.get(&id)) {
-            let mut row = QueryRow::new();
-            row.insert("original_profile_image_url".into(), user.avatar_url.clone());
-            row.insert("o_profile_image_url".into(), user.avatar_url.clone());
-            return vec![row];
-        }
+    if lower.contains("profile_image_url")
+        && let Some(user) = first_id.and_then(|id| st.users.get(&id))
+    {
+        let mut row = QueryRow::new();
+        row.insert("original_profile_image_url".into(), user.avatar_url.clone());
+        row.insert("o_profile_image_url".into(), user.avatar_url.clone());
+        return vec![row];
     }
 
-    if lower.contains("from db2.friends") || lower.contains("from db2.open_chat_member") {
-        if let Some(user) = first_id.and_then(|id| st.users.get(&id)) {
-            let mut row = QueryRow::new();
-            row.insert("name".into(), Some(user.name.clone()));
-            row.insert("nickname".into(), Some(user.name.clone()));
-            return vec![row];
-        }
+    if (lower.contains("from db2.friends") || lower.contains("from db2.open_chat_member"))
+        && let Some(user) = first_id.and_then(|id| st.users.get(&id))
+    {
+        let mut row = QueryRow::new();
+        row.insert("name".into(), Some(user.name.clone()));
+        row.insert("nickname".into(), Some(user.name.clone()));
+        return vec![row];
     }
 
     Vec::new()

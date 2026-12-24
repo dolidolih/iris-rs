@@ -61,10 +61,10 @@ pub use api::{IrisApi, MediaInput, MediaKind, RoomMessagesQuery, SearchRequest, 
 pub use args::Args;
 pub use bot::{Bot, Client, EventHandler};
 pub use command::{Command, Router};
-pub use db::{KakaoDb, KAKAO_DB_SCHEMA_MD};
+pub use db::{KAKAO_DB_SCHEMA_MD, KakaoDb};
 pub use endpoint::IrisEndpoint;
 pub use error::{Error, Result, ResultExt};
-pub use fmt::{read_more, see_more_separator, MessageBuilder, Reply};
+pub use fmt::{MessageBuilder, Reply, read_more, see_more_separator};
 pub use guard::{Check, Guard, GuardOutcome};
 #[cfg(feature = "kakaolink")]
 pub use kakaolink::{
@@ -87,7 +87,7 @@ pub mod prelude {
     pub use crate::db::KakaoDb;
     pub use crate::endpoint::IrisEndpoint;
     pub use crate::error::{Error, Result, ResultExt};
-    pub use crate::fmt::{read_more, MessageBuilder, Reply};
+    pub use crate::fmt::{MessageBuilder, Reply, read_more};
     pub use crate::guard::{Check, Guard, GuardOutcome};
     #[cfg(feature = "kakaolink")]
     pub use crate::kakaolink::{IrisLink, KakaoLinkSendRequest, SearchFrom, SearchRoomType};

@@ -6,7 +6,7 @@ use bytes::Bytes;
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
-use crate::api::{json_as_i64, IrisApi};
+use crate::api::{IrisApi, json_as_i64};
 use crate::error::Result;
 use crate::models::event::{MessageExtension, MessageType};
 

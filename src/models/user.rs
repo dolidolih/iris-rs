@@ -121,11 +121,10 @@ impl User {
         self.resolved_name
             .get_or_init(|| async {
                 // Prefer Iris v0.36+ /user/name/{id} (supports KakaoTalk 26.10+ SQLCipher crypto_user_database).
-                if let Ok(Some(name)) = self.api.get_user_name(self.id).await {
-                    if !name.is_empty() {
+                if let Ok(Some(name)) = self.api.get_user_name(self.id).await
+                    && !name.is_empty() {
                         return Some(name);
                     }
-                }
 
                 // Fallback to legacy irispy-client SQL queries for older Iris servers.
                 if self.bot_id == Some(self.id) {
@@ -234,11 +233,10 @@ impl Avatar {
         self.url_cache
             .get_or_init(|| async {
                 // Prefer Iris v0.36+ /user/{id} (supports KakaoTalk 26.10+ encrypted user DB).
-                if let Ok(Some(profile)) = self.api.get_user(self.user_id).await {
-                    if let Some(url) = profile.profile_image_url.filter(|s| !s.is_empty()) {
+                if let Ok(Some(profile)) = self.api.get_user(self.user_id).await
+                    && let Some(url) = profile.profile_image_url.filter(|s| !s.is_empty()) {
                         return Some(url);
                     }
-                }
 
                 // Fallback to legacy irispy-client SQL queries.
                 if self.user_id < OPENCHAT_USER_ID_THRESHOLD {

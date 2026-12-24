@@ -18,7 +18,7 @@ use std::time::Duration;
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use futures_util::StreamExt;
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::api::{IrisApi, MediaInput, RoomMessagesQuery, SearchRequest};
@@ -351,10 +351,7 @@ pub struct SearchArgs {
 #[derive(Debug, Subcommand)]
 pub enum KakaoLinkCmd {
     /// Save KakaoLink app_key and origin into iris.db.
-    Config {
-        app_key: String,
-        origin: String,
-    },
+    Config { app_key: String, origin: String },
     /// Send a KakaoLink custom template message right from the CLI.
     Send {
         /// Target chatroom title or friend nickname.
@@ -404,22 +401,42 @@ pub enum AdminCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum BanCmd {
-    Add { user_id: i64 },
-    Del { user_id: i64 },
+    Add {
+        user_id: i64,
+    },
+    Del {
+        user_id: i64,
+    },
     /// List all banned users, or check a specific user ID.
-    List { user_id: Option<i64> },
+    List {
+        user_id: Option<i64>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum KvCmd {
-    Get { key: String },
+    Get {
+        key: String,
+    },
     /// Store a value (parsed as JSON if valid, otherwise saved as a JSON string).
-    Put { key: String, value: String },
-    Del { key: String },
+    Put {
+        key: String,
+        value: String,
+    },
+    Del {
+        key: String,
+    },
     List,
-    Search { query: String },
-    SearchKey { query: String },
-    SearchJson { dot_path: String, query: String },
+    Search {
+        query: String,
+    },
+    SearchKey {
+        query: String,
+    },
+    SearchJson {
+        dot_path: String,
+        query: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -476,10 +493,18 @@ pub enum ServiceCmd {
         #[arg(long)]
         dry_run: bool,
     },
-    Start { name: Option<String> },
-    Stop { name: Option<String> },
-    Restart { name: Option<String> },
-    Status { name: Option<String> },
+    Start {
+        name: Option<String>,
+    },
+    Stop {
+        name: Option<String>,
+    },
+    Restart {
+        name: Option<String>,
+    },
+    Status {
+        name: Option<String>,
+    },
 }
 
 /// Entry point invoked by `src/bin/iris-rs.rs` (and callable directly in integration tests).
@@ -531,12 +556,18 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     );
                 }
                 OutputFormat::Text => {
-                    println!("Initialized iris-rs project in {}", summary.target_dir.display());
+                    println!(
+                        "Initialized iris-rs project in {}",
+                        summary.target_dir.display()
+                    );
                     for p in &summary.created {
                         println!("  + {}", p.display());
                     }
                     for p in &summary.skipped {
-                        println!("  = {} (kept existing; pass --force to overwrite)", p.display());
+                        println!(
+                            "  = {} (kept existing; pass --force to overwrite)",
+                            p.display()
+                        );
                     }
                     println!("\nNext steps:");
                     println!("  cargo test   # verify offline with TestApp");
@@ -627,9 +658,15 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 kv.set_kakaolink_config(&app_key, &origin)?;
                 match fmt {
                     OutputFormat::Text => {
-                        println!("Saved KakaoLink config to {}: app_key={app_key}, origin={origin}", db_path.display());
+                        println!(
+                            "Saved KakaoLink config to {}: app_key={app_key}, origin={origin}",
+                            db_path.display()
+                        );
                     }
-                    _ => print_json(&json!({ "ok": true, "app_key": app_key, "origin": origin }), fmt),
+                    _ => print_json(
+                        &json!({ "ok": true, "app_key": app_key, "origin": origin }),
+                        fmt,
+                    ),
                 }
                 Ok(())
             }
@@ -653,8 +690,13 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     .search_exact(!contains);
                 link.send(req).await?;
                 match fmt {
-                    OutputFormat::Text => println!("Sent KakaoLink template {template_id} to '{receiver}'."),
-                    _ => print_json(&json!({ "ok": true, "receiver": receiver, "template_id": template_id }), fmt),
+                    OutputFormat::Text => {
+                        println!("Sent KakaoLink template {template_id} to '{receiver}'.")
+                    }
+                    _ => print_json(
+                        &json!({ "ok": true, "receiver": receiver, "template_id": template_id }),
+                        fmt,
+                    ),
                 }
                 Ok(())
             }
@@ -817,17 +859,27 @@ async fn handle_schema(url: &str, args: SchemaArgs, fmt: OutputFormat) -> Result
             OutputFormat::Text => {
                 println!("Columns of {schema}.{table}:");
                 for c in &cols {
-                    let pk = if c.pk > 0 { format!(" PK({})", c.pk) } else { String::new() };
+                    let pk = if c.pk > 0 {
+                        format!(" PK({})", c.pk)
+                    } else {
+                        String::new()
+                    };
                     let nn = if c.not_null { " NOT NULL" } else { "" };
                     let def = c
                         .default_value
                         .as_deref()
                         .map(|d| format!(" DEFAULT {d}"))
                         .unwrap_or_default();
-                    println!("  {:2}  {:<28} {}{}{}{}", c.cid, c.name, c.col_type, nn, pk, def);
+                    println!(
+                        "  {:2}  {:<28} {}{}{}{}",
+                        c.cid, c.name, c.col_type, nn, pk, def
+                    );
                 }
             }
-            _ => print_json(&json!({ "schema": schema, "table": table, "columns": cols }), fmt),
+            _ => print_json(
+                &json!({ "schema": schema, "table": table, "columns": cols }),
+                fmt,
+            ),
         }
         return Ok(());
     }
@@ -846,7 +898,16 @@ async fn handle_schema(url: &str, args: SchemaArgs, fmt: OutputFormat) -> Result
         OutputFormat::Text => {
             println!("Attached SQLite databases on {url}:");
             for d in &dbs {
-                println!("  [{}] {:<6} {}", d.seq, d.name, if d.file.is_empty() { ":memory:" } else { &d.file });
+                println!(
+                    "  [{}] {:<6} {}",
+                    d.seq,
+                    d.name,
+                    if d.file.is_empty() {
+                        ":memory:"
+                    } else {
+                        &d.file
+                    }
+                );
                 if let Some(tbls) = schema_tables.get(&d.name).and_then(Value::as_array) {
                     let names: Vec<&str> = tbls.iter().filter_map(Value::as_str).collect();
                     println!("       tables ({}): {}", names.len(), names.join(", "));
@@ -928,11 +989,7 @@ async fn handle_send(url: &str, args: SendArgs, fmt: OutputFormat) -> Result<()>
     }
 
     if !args.images.is_empty() {
-        let inputs: Vec<MediaInput> = args
-            .images
-            .into_iter()
-            .map(media_input_from_arg)
-            .collect();
+        let inputs: Vec<MediaInput> = args.images.into_iter().map(media_input_from_arg).collect();
         let resp = api.reply_images(room_id, inputs, args.thread).await?;
         results.push(json!({ "kind": "images", "response": resp }));
     }
@@ -958,12 +1015,7 @@ fn media_input_from_arg(arg: String) -> MediaInput {
     }
 }
 
-async fn handle_listen(
-    url: &str,
-    args: ListenArgs,
-    fmt: OutputFormat,
-    quiet: bool,
-) -> Result<()> {
+async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bool) -> Result<()> {
     let endpoint = IrisEndpoint::parse(url)?;
     let matcher = match &args.pattern {
         Some(p) => Some(Regex::new(p)?),
@@ -1020,10 +1072,11 @@ async fn handle_listen(
                         .and_then(|e| e.type_name.as_deref())
                         .unwrap_or_else(|| MessageType::classify(msg_type_code, origin));
 
-                    if let Some(ref rf) = args.room {
-                        if room_id != rf && !room_name.contains(rf.as_str()) {
-                            continue;
-                        }
+                    if let Some(ref rf) = args.room
+                        && room_id != rf
+                        && !room_name.contains(rf.as_str())
+                    {
+                        continue;
                     }
                     if !args.origin.is_empty()
                         && !args.origin.iter().any(|o| o.eq_ignore_ascii_case(origin))
@@ -1031,14 +1084,17 @@ async fn handle_listen(
                         continue;
                     }
                     if !args.msg_type.is_empty()
-                        && !args.msg_type.iter().any(|t| t.eq_ignore_ascii_case(type_name))
+                        && !args
+                            .msg_type
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case(type_name))
                     {
                         continue;
                     }
-                    if let Some(ref rx) = matcher {
-                        if !rx.is_match(&ev.msg) {
-                            continue;
-                        }
+                    if let Some(ref rx) = matcher
+                        && !rx.is_match(&ev.msg)
+                    {
+                        continue;
                     }
 
                     match fmt {
@@ -1081,10 +1137,10 @@ async fn handle_listen(
                     }
 
                     seen += 1;
-                    if let Some(limit) = args.count {
-                        if seen >= limit {
-                            return Ok(());
-                        }
+                    if let Some(limit) = args.count
+                        && seen >= limit
+                    {
+                        return Ok(());
                     }
                 }
             }
@@ -1130,13 +1186,27 @@ async fn handle_rooms(url: &str, args: RoomsArgs, fmt: OutputFormat) -> Result<(
 
     if let Some(room_id) = args.meta {
         let meta = api.get_room_meta(room_id).await?;
-        print_json(&json!(meta), if fmt == OutputFormat::Text { OutputFormat::Json } else { fmt });
+        print_json(
+            &json!(meta),
+            if fmt == OutputFormat::Text {
+                OutputFormat::Json
+            } else {
+                fmt
+            },
+        );
         return Ok(());
     }
 
     if let Some(room_id) = args.links {
         let links = api.get_room_links(room_id).await?;
-        print_json(&json!(links), if fmt == OutputFormat::Text { OutputFormat::Json } else { fmt });
+        print_json(
+            &json!(links),
+            if fmt == OutputFormat::Text {
+                OutputFormat::Json
+            } else {
+                fmt
+            },
+        );
         return Ok(());
     }
 
@@ -1195,10 +1265,10 @@ async fn handle_history(url: &str, args: HistoryArgs, fmt: OutputFormat) -> Resu
                 let sender = item.sender.as_deref().unwrap_or("Unknown");
                 println!("[{id}] {sender}: {}", item.msg);
             }
-            if page.has_more {
-                if let Some(ref cur) = page.next_cursor {
-                    println!("--- more available: --before {cur} ---");
-                }
+            if page.has_more
+                && let Some(ref cur) = page.next_cursor
+            {
+                println!("--- more available: --before {cur} ---");
             }
         }
         OutputFormat::Jsonl => {
@@ -1241,7 +1311,11 @@ async fn handle_msg(url: &str, args: MsgArgs, fmt: OutputFormat) -> Result<()> {
         match fmt {
             OutputFormat::Text => match rec {
                 Some(d) => {
-                    println!("deleted: {} (by {})", d.deleted, d.who.as_deref().unwrap_or("?"));
+                    println!(
+                        "deleted: {} (by {})",
+                        d.deleted,
+                        d.who.as_deref().unwrap_or("?")
+                    );
                     if let Some(orig) = d.original {
                         println!(
                             "original [{}]: {}",

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
 use crate::api::{IrisApi, MessagePage, RoomMember, RoomMessagesQuery};
@@ -38,7 +38,10 @@ impl Room {
             .get_or_init(|| async {
                 let rows = self
                     .api
-                    .query("SELECT type FROM chat_rooms WHERE id = ?", vec![json!(self.id)])
+                    .query(
+                        "SELECT type FROM chat_rooms WHERE id = ?",
+                        vec![json!(self.id)],
+                    )
                     .await
                     .ok()?;
                 rows.first()

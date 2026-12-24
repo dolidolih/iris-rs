@@ -9,18 +9,18 @@
 
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{Semaphore, broadcast};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::api::IrisApi;
 use crate::command::{
-    format_default_help, into_chat_handler, ChatHandlerFn, Command, EventSubscription,
-    MessageMatcher, RoutedCommand, Router, TriggerHandler,
+    ChatHandlerFn, Command, EventSubscription, MessageMatcher, RoutedCommand, Router,
+    TriggerHandler, format_default_help, into_chat_handler,
 };
 use crate::endpoint::IrisEndpoint;
 use crate::error::{Error, Result};
@@ -507,12 +507,7 @@ impl Bot {
     }
 
     /// Schedule a periodic background task (e.g. reminders, feed polling, daily briefings).
-    pub fn every<F, Fut>(
-        mut self,
-        name: impl Into<String>,
-        interval: Duration,
-        handler: F,
-    ) -> Self
+    pub fn every<F, Fut>(mut self, name: impl Into<String>, interval: Duration, handler: F) -> Self
     where
         F: Fn(AppContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
@@ -666,10 +661,10 @@ impl Bot {
                         }
                     }
 
-                    if self.enable_extension_on_connect {
-                        if let Err(err) = self.api.set_extension_enabled(true).await {
-                            tracing::warn!(%err, "failed to enable Iris extension metadata");
-                        }
+                    if self.enable_extension_on_connect
+                        && let Err(err) = self.api.set_extension_enabled(true).await
+                    {
+                        tracing::warn!(%err, "failed to enable Iris extension metadata");
                     }
 
                     for ready in &self.ready_handlers {
@@ -835,7 +830,11 @@ impl Bot {
                 if !trigger.matcher.matches(ctx.text()) {
                     continue;
                 }
-                if !self.run_guards(&trigger.guards, &ctx).await.unwrap_or(false) {
+                if !self
+                    .run_guards(&trigger.guards, &ctx)
+                    .await
+                    .unwrap_or(false)
+                {
                     continue;
                 }
                 self.invoke_with_middleware(
@@ -858,12 +857,12 @@ impl Bot {
                 return true;
             }
             for prefix in &self.prefixes {
-                if !prefix.is_empty() && !trigger.starts_with(prefix.as_str()) {
-                    if let Some(rest) = token.strip_prefix(prefix.as_str()) {
-                        if rest == trigger {
-                            return true;
-                        }
-                    }
+                if !prefix.is_empty()
+                    && !trigger.starts_with(prefix.as_str())
+                    && let Some(rest) = token.strip_prefix(prefix.as_str())
+                    && rest == trigger
+                {
+                    return true;
                 }
             }
         }
@@ -983,13 +982,8 @@ impl Bot {
                 _ => Ok(()),
             };
             if let Err(err) = res {
-                self.emit_error(
-                    ctx.event.as_str(),
-                    "EventHandler",
-                    err,
-                    Some(ctx.clone()),
-                )
-                .await;
+                self.emit_error(ctx.event.as_str(), "EventHandler", err, Some(ctx.clone()))
+                    .await;
             }
         }
     }
@@ -999,10 +993,10 @@ impl Bot {
             match guard.check(ctx).await {
                 Ok(GuardOutcome::Allow) => {}
                 Ok(GuardOutcome::Deny(maybe_reply)) => {
-                    if let Some(reply_msg) = maybe_reply {
-                        if let Err(err) = ctx.reply(reply_msg).await {
-                            tracing::error!(%err, guard = guard.name(), "failed to send guard rejection reply");
-                        }
+                    if let Some(reply_msg) = maybe_reply
+                        && let Err(err) = ctx.reply(reply_msg).await
+                    {
+                        tracing::error!(%err, guard = guard.name(), "failed to send guard rejection reply");
                     }
                     return Ok(false);
                 }

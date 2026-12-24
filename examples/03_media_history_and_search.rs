@@ -46,7 +46,13 @@ async fn main() -> Result<()> {
                 }
                 let body = hits
                     .iter()
-                    .map(|h| format!("• [{}] {}", h.sender_name.as_deref().unwrap_or("?"), h.preview))
+                    .map(|h| {
+                        format!(
+                            "• [{}] {}",
+                            h.sender_name.as_deref().unwrap_or("?"),
+                            h.preview
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n");
                 ctx.reply_read_more(format!("'{}' 검색 결과 ({}건)", query, hits.len()), body)
@@ -58,16 +64,16 @@ async fn main() -> Result<()> {
         )
         // Recover deleted messages automatically when Iris broadcasts SYNCDLMSG/SYNCMODMSG
         .on_deleted(|ctx| async move {
-            if let Some(rec) = ctx.get_deleted_recovery().await? {
-                if let Some(orig) = rec.original {
-                    tracing::info!(
-                        room = %ctx.room.name,
-                        who = ?rec.who,
-                        original_sender = ?orig.sender,
-                        original_msg = %orig.msg,
-                        "deleted message recovered"
-                    );
-                }
+            if let Some(rec) = ctx.get_deleted_recovery().await?
+                && let Some(orig) = rec.original
+            {
+                tracing::info!(
+                    room = %ctx.room.name,
+                    who = ?rec.who,
+                    original_sender = ?orig.sender,
+                    original_msg = %orig.msg,
+                    "deleted message recovered"
+                );
             }
             Ok(())
         })

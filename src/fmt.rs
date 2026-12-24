@@ -14,7 +14,12 @@ pub fn see_more_separator() -> String {
 
 /// Format a message with a visible summary header and a collapsed `"전체보기"` body.
 pub fn read_more(summary: impl AsRef<str>, body: impl AsRef<str>) -> String {
-    format!("{}{}\n{}", summary.as_ref(), see_more_separator(), body.as_ref())
+    format!(
+        "{}{}\n{}",
+        summary.as_ref(),
+        see_more_separator(),
+        body.as_ref()
+    )
 }
 
 /// Fluent, Discord-embed-inspired text message builder tailored for KakaoTalk.

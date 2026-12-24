@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
+use reqwest::Client;
 use reqwest::cookie::Jar;
 use reqwest::header::{HeaderMap, HeaderValue, REFERER, USER_AGENT};
-use reqwest::Client;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -237,7 +237,8 @@ impl KakaoLink {
         receiver: &Value,
     ) -> std::result::Result<(), KakaoLinkError> {
         let receiver_json = serde_json::to_string(receiver)?;
-        let receiver_b64 = base64::engine::general_purpose::URL_SAFE.encode(receiver_json.as_bytes());
+        let receiver_b64 =
+            base64::engine::general_purpose::URL_SAFE.encode(receiver_json.as_bytes());
 
         let res = client
             .post("https://sharer.kakao.com/picker/send")
@@ -310,7 +311,9 @@ impl KakaoLink {
         if res.url().path().starts_with("/talk_tms_auth/service") {
             tracing::info!("KakaoLink: solving additional 2FA verification");
             let tfa_html = res.text().await?;
-            let continue_url = self.solve_two_factor_auth(&session.client, &tfa_html).await?;
+            let continue_url = self
+                .solve_two_factor_auth(&session.client, &tfa_html)
+                .await?;
             res = session
                 .client
                 .get(&continue_url)
@@ -687,26 +690,25 @@ pub(crate) fn search_picker_receiver(
     search_room_type: SearchRoomType,
 ) -> std::result::Result<Value, KakaoLinkError> {
     let mut candidates: Vec<&Value> = Vec::new();
-    if matches!(search_from, SearchFrom::All | SearchFrom::Chatrooms) {
-        if let Some(chats) = picker_data.get("chats").and_then(Value::as_array) {
-            candidates.extend(chats.iter());
-        }
+    if matches!(search_from, SearchFrom::All | SearchFrom::Chatrooms)
+        && let Some(chats) = picker_data.get("chats").and_then(Value::as_array)
+    {
+        candidates.extend(chats.iter());
     }
-    if matches!(search_from, SearchFrom::All | SearchFrom::Friends) {
-        if let Some(friends) = picker_data.get("friends").and_then(Value::as_array) {
-            candidates.extend(friends.iter());
-        }
+    if matches!(search_from, SearchFrom::All | SearchFrom::Friends)
+        && let Some(friends) = picker_data.get("friends").and_then(Value::as_array)
+    {
+        candidates.extend(friends.iter());
     }
 
     let wanted_room_type = search_room_type.as_wire_str();
 
     for receiver in candidates {
-        if let Some(chat_type) = receiver.get("chat_room_type").and_then(Value::as_str) {
-            if let Some(wanted) = wanted_room_type {
-                if chat_type != wanted {
-                    continue;
-                }
-            }
+        if let Some(chat_type) = receiver.get("chat_room_type").and_then(Value::as_str)
+            && let Some(wanted) = wanted_room_type
+            && chat_type != wanted
+        {
+            continue;
         }
 
         let current_title = receiver

@@ -73,7 +73,10 @@ fn test_pykv_sqlite_schema_compatibility() -> Result<()> {
     assert_eq!(kv.admins()?, vec![2002, 3003]);
 
     kv.put("custom", &json!({"ok": true}))?;
-    assert_eq!(kv.get::<serde_json::Value>("custom")?, Some(json!({"ok": true})));
+    assert_eq!(
+        kv.get::<serde_json::Value>("custom")?,
+        Some(json!({"ok": true}))
+    );
     assert!(kv.delete("custom")?);
     assert_eq!(kv.get_raw("custom")?, None);
 

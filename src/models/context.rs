@@ -8,16 +8,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::api::{
-    json_as_i32, json_as_i64, ApiResponse, DeletedRecovery, IrisApi, MediaInput, QueryRow,
-    Reaction,
+    ApiResponse, DeletedRecovery, IrisApi, MediaInput, QueryRow, Reaction, json_as_i32, json_as_i64,
 };
 use crate::args::Args;
 use crate::error::{Error, Result};
-use crate::fmt::{read_more, Reply};
+use crate::fmt::{Reply, read_more};
 use crate::kv::KvStore;
 use crate::models::{EventKind, Message, RawIrisEvent, Room, User};
 
@@ -210,7 +209,13 @@ impl ChatContext {
         let sender_name = raw_event.sender;
 
         let room = Room::new(chat_id, room_name, app.api().clone());
-        let sender = User::new(user_id, chat_id, sender_name, app.bot_id(), app.api().clone());
+        let sender = User::new(
+            user_id,
+            chat_id,
+            sender_name,
+            app.bot_id(),
+            app.api().clone(),
+        );
         let mut message = Message::from_raw_parts(
             msg_id,
             msg_type,
@@ -242,9 +247,7 @@ impl ChatContext {
         let mut cloned = self.clone();
         cloned.subcommand_path = Some(format!("{} {sub_name}", self.command()));
         cloned.subcommand_param = rest_param.clone();
-        cloned.message.has_param = rest_param
-            .as_deref()
-            .is_some_and(|p| !p.trim().is_empty());
+        cloned.message.has_param = rest_param.as_deref().is_some_and(|p| !p.trim().is_empty());
         cloned.message.param = rest_param;
         cloned
     }
@@ -283,7 +286,8 @@ impl ChatContext {
 
     /// Returns `true` if this message was sent by the bot itself.
     pub fn is_from_bot(&self) -> bool {
-        self.bot_id().is_some_and(|id| id != 0 && id == self.sender.id)
+        self.bot_id()
+            .is_some_and(|id| id != 0 && id == self.sender.id)
     }
 
     /// Full message text (`self.message.msg`).
@@ -373,7 +377,9 @@ impl ChatContext {
         message: impl Into<String>,
         thread_id: i64,
     ) -> Result<ApiResponse> {
-        self.api().reply(self.room.id, message, Some(thread_id)).await
+        self.api()
+            .reply(self.room.id, message, Some(thread_id))
+            .await
     }
 
     /// Reply with a single image (bytes, file path, URL, or named image) to the current room.
@@ -406,7 +412,11 @@ impl ChatContext {
     // ── Interactive Collectors (Discord `wait_for` / `serenity::collector` style) ──
 
     /// Wait for the next incoming standard message matching `predicate` within `timeout`.
-    pub async fn wait_for_message<F>(&self, timeout: Duration, mut predicate: F) -> Option<ChatContext>
+    pub async fn wait_for_message<F>(
+        &self,
+        timeout: Duration,
+        mut predicate: F,
+    ) -> Option<ChatContext>
     where
         F: FnMut(&ChatContext) -> bool,
     {
@@ -506,7 +516,10 @@ impl ChatContext {
 
         let rows = self
             .api()
-            .query("SELECT * FROM chat_logs WHERE id = ?", vec![json!(src_log_id)])
+            .query(
+                "SELECT * FROM chat_logs WHERE id = ?",
+                vec![json!(src_log_id)],
+            )
             .await?;
         let Some(row) = rows.into_iter().next() else {
             return Ok(None);
@@ -626,10 +639,10 @@ impl ChatContext {
     }
 
     async fn lookup_user_name(&self, user_id: i64) -> Option<String> {
-        if let Ok(Some(name)) = self.api().get_user_name(user_id).await {
-            if !name.is_empty() {
-                return Some(name);
-            }
+        if let Ok(Some(name)) = self.api().get_user_name(user_id).await
+            && !name.is_empty()
+        {
+            return Some(name);
         }
         const SQL: &str = "WITH info AS (SELECT ? AS user_id) SELECT COALESCE(open_chat_member.nickname, friends.name) AS name, COALESCE(open_chat_member.enc, friends.enc) AS enc FROM info LEFT JOIN db2.open_chat_member ON open_chat_member.user_id = info.user_id LEFT JOIN db2.friends ON friends.id = info.user_id;";
         self.api()

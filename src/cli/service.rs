@@ -64,12 +64,16 @@ pub fn handle_create(opts: ServiceCreateOptions) -> Result<()> {
 
     let endpoint = match opts.endpoint {
         Some(ep) if !ep.trim().is_empty() => ep,
-        _ => prompt("Iris endpoint (e.g. 127.0.0.1:3000)", Some("127.0.0.1:3000"))?,
+        _ => prompt(
+            "Iris endpoint (e.g. 127.0.0.1:3000)",
+            Some("127.0.0.1:3000"),
+        )?,
     };
     let service_name = match opts.name {
         Some(n) if !n.trim().is_empty() => normalize_service_name(&n),
         _ => {
-            let default_name = resolve_service_name_from_env().unwrap_or_else(|| DEFAULT_SERVICE_NAME.into());
+            let default_name =
+                resolve_service_name_from_env().unwrap_or_else(|| DEFAULT_SERVICE_NAME.into());
             normalize_service_name(&prompt("Systemd service name", Some(&default_name))?)
         }
     };

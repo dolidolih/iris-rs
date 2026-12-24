@@ -49,7 +49,7 @@ pub fn scaffold_project(opts: &InitOptions) -> Result<InitSummary> {
         r#"[package]
 name = "{name}"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 [dependencies]
 {dep}
@@ -70,8 +70,7 @@ tracing-subscriber = {{ version = "0.3", features = ["env-filter"] }}
     );
 
     let agents_md = build_agents_md(&opts.project_name, opts.template);
-    let claude_md =
-        "Read [AGENTS.md](./AGENTS.md) for this bot's architecture, conventions, and test commands.\n";
+    let claude_md = "Read [AGENTS.md](./AGENTS.md) for this bot's architecture, conventions, and test commands.\n";
 
     write_if_allowed(
         &opts.target_dir.join("Cargo.toml"),

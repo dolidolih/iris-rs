@@ -6,8 +6,8 @@
 //!   cargo test --test live_iris_test -- --ignored --nocapture
 //! ```
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use iris_rs::api::{IrisApi, RoomMessagesQuery, SearchRequest, SqlQuery};
@@ -68,9 +68,11 @@ async fn test_live_iris_sdk_end_to_end() -> Result<()> {
     assert!(!page.items.is_empty());
 
     // Check if there's a photo message in recent history and verify ChatImage::download_all
-    if let Some(photo_frame) = page.items.iter().find(|it| {
-        it.raw["type"].as_str().and_then(|s| s.parse::<i32>().ok()) == Some(2)
-    }) {
+    if let Some(photo_frame) = page
+        .items
+        .iter()
+        .find(|it| it.raw["type"].as_str().and_then(|s| s.parse::<i32>().ok()) == Some(2))
+    {
         let dummy_bot = Client::with_parts(IrisEndpoint::parse(&url)?, KvStore::in_memory()?);
         dummy_bot.set_bot_id(cfg.bot_id);
         let ctx_holder = Arc::new(tokio::sync::Mutex::new(None));
@@ -156,7 +158,10 @@ async fn test_live_iris_sdk_end_to_end() -> Result<()> {
     while !ready.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(ready.load(Ordering::SeqCst), "Bot did not connect to live WS");
+    assert!(
+        ready.load(Ordering::SeqCst),
+        "Bot did not connect to live WS"
+    );
 
     // Send trigger ONLY to room_id
     api.reply(room_id, "!iris-sdk-ping verified", None).await?;
@@ -200,7 +205,10 @@ async fn test_live_kakao_db_readonly() -> Result<()> {
     let db = IrisApi::from_url(&url)?.db();
 
     let attached = db.attached_databases().await?;
-    println!("attached DBs: {:?}", attached.iter().map(|d| &d.name).collect::<Vec<_>>());
+    println!(
+        "attached DBs: {:?}",
+        attached.iter().map(|d| &d.name).collect::<Vec<_>>()
+    );
     assert!(attached.iter().any(|d| d.name == "db1"));
     assert!(attached.iter().any(|d| d.name == "db2"));
 
@@ -221,7 +229,12 @@ async fn test_live_kakao_db_readonly() -> Result<()> {
 
     let logs = db.recent_logs(room_id, 5).await?;
     assert!(!logs.is_empty());
-    println!("recent_logs[0]: id={} type={} msg={:?}", logs[0].id, logs[0].type_name(), logs[0].message);
+    println!(
+        "recent_logs[0]: id={} type={} msg={:?}",
+        logs[0].id,
+        logs[0].type_name(),
+        logs[0].message
+    );
 
     let stats = db.room_message_stats(room_id, 0, 5).await?;
     println!("room_message_stats: {:?}", stats);

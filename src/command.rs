@@ -163,8 +163,8 @@ impl Command {
             }
         };
 
-        let names = std::iter::once(self.name.as_str())
-            .chain(self.aliases.iter().map(String::as_str));
+        let names =
+            std::iter::once(self.name.as_str()).chain(self.aliases.iter().map(String::as_str));
 
         for name in names {
             // Exact literal match (handles explicit prefix like "!ping" or prefix-less mode)
@@ -173,12 +173,12 @@ impl Command {
             }
             // Prefix-stripped match (handles `.prefix("!")` + `Command::new("ping", ...)`)
             for prefix in prefixes {
-                if !prefix.is_empty() && !name.starts_with(prefix.as_str()) {
-                    if let Some(rest) = token.strip_prefix(prefix.as_str()) {
-                        if eq(name, rest) {
-                            return true;
-                        }
-                    }
+                if !prefix.is_empty()
+                    && !name.starts_with(prefix.as_str())
+                    && let Some(rest) = token.strip_prefix(prefix.as_str())
+                    && eq(name, rest)
+                {
+                    return true;
                 }
             }
         }
@@ -483,7 +483,11 @@ impl Router {
     /// Flatten this router's own guards/middleware onto all child entries (used when mounting on `Bot`).
     pub(crate) fn into_flattened(
         self,
-    ) -> (Vec<RoutedCommand>, Vec<TriggerHandler>, Vec<EventSubscription>) {
+    ) -> (
+        Vec<RoutedCommand>,
+        Vec<TriggerHandler>,
+        Vec<EventSubscription>,
+    ) {
         let Router {
             name,
             guards,

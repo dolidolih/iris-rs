@@ -277,12 +277,7 @@ impl Guard {
 
     /// Rate-limit a command/plugin per user with a custom notice reply when rate-limited.
     pub fn cooldown_per_user_or_reply(duration: Duration, reply_msg: impl Into<String>) -> Self {
-        Self::cooldown_inner(
-            "cooldown_per_user",
-            duration,
-            false,
-            Some(reply_msg.into()),
-        )
+        Self::cooldown_inner("cooldown_per_user", duration, false, Some(reply_msg.into()))
     }
 
     /// Rate-limit a command/plugin per chat room.

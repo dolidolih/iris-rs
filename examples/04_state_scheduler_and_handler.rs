@@ -2,8 +2,8 @@
 //!
 //! Run: `IRIS_URL=127.0.0.1:3000 cargo run --example 04_state_scheduler_and_handler`
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use iris_rs::guard::BoxFuture;

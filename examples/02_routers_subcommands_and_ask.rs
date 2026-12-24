@@ -81,7 +81,10 @@ fn game_router() -> Router {
     Router::named("게임").command(
         Command::new("퀴즈", |ctx| async move {
             let answer = ctx
-                .ask("대한민국의 수도는? (15초 안에 답하세요!)", Duration::from_secs(15))
+                .ask(
+                    "대한민국의 수도는? (15초 안에 답하세요!)",
+                    Duration::from_secs(15),
+                )
                 .await?;
             match answer {
                 Some(reply) if reply.text().trim() == "서울" => {
@@ -89,8 +92,11 @@ fn game_router() -> Router {
                         .await?;
                 }
                 Some(reply) => {
-                    ctx.reply(format!("아쉽네요! '{}'은(는) 오답입니다. 정답은 서울!", reply.text()))
-                        .await?;
+                    ctx.reply(format!(
+                        "아쉽네요! '{}'은(는) 오답입니다. 정답은 서울!",
+                        reply.text()
+                    ))
+                    .await?;
                 }
                 None => {
                     ctx.reply("시간 초과! 정답은 서울입니다.").await?;

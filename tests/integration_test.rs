@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use iris_rs::guard::BoxFuture;
@@ -35,7 +35,9 @@ async fn test_prefixes_routers_subcommands_args_and_help() -> Result<()> {
                 Command::new("add", |ctx| async move {
                     let mut args = ctx.args();
                     let urgent = args.take_flag("--urgent");
-                    let tag = args.take_option("--tag").unwrap_or_else(|| "general".into());
+                    let tag = args
+                        .take_option("--tag")
+                        .unwrap_or_else(|| "general".into());
                     let title = args.require_str("제목")?;
                     let count: u32 = args.next()?.unwrap_or(1);
                     ctx.reply(format!("add:{urgent}:{tag}:{title}:{count}"))
@@ -51,23 +53,29 @@ async fn test_prefixes_routers_subcommands_args_and_help() -> Result<()> {
             })),
     );
 
-    let bot = Client::with_parts(IrisEndpoint::parse("127.0.0.1:3000")?, KvStore::in_memory()?)
-        .prefix("!")
-        // Register both without prefix ("hi") and with explicit prefix ("!ping") — neither should double-prefix!
-        .on_command("hi", |ctx| async move {
-            ctx.reply(format!("Hello, {}!", ctx.sender_name())).await?;
-            Ok(())
-        })
-        .on_command("!ping", |ctx| async move {
-            ctx.reply("pong").await?;
-            Ok(())
-        })
-        .merge(todo_router)
-        .with_help_aliases(["help", "도움말"]);
+    let bot = Client::with_parts(
+        IrisEndpoint::parse("127.0.0.1:3000")?,
+        KvStore::in_memory()?,
+    )
+    .prefix("!")
+    // Register both without prefix ("hi") and with explicit prefix ("!ping") — neither should double-prefix!
+    .on_command("hi", |ctx| async move {
+        ctx.reply(format!("Hello, {}!", ctx.sender_name())).await?;
+        Ok(())
+    })
+    .on_command("!ping", |ctx| async move {
+        ctx.reply("pong").await?;
+        Ok(())
+    })
+    .merge(todo_router)
+    .with_help_aliases(["help", "도움말"]);
 
     let app = TestApp::new(bot).await?;
 
-    assert_eq!(app.send_message("!hi").await?.texts(), vec!["Hello, Alice!"]);
+    assert_eq!(
+        app.send_message("!hi").await?.texts(),
+        vec!["Hello, Alice!"]
+    );
     assert_eq!(app.send_message("!ping").await?.texts(), vec!["pong"]);
 
     // Quote-aware typed args on subcommand
@@ -77,7 +85,10 @@ async fn test_prefixes_routers_subcommands_args_and_help() -> Result<()> {
     assert_eq!(res.texts(), vec!["add:true:work:기획서 작성:3"]);
 
     // Second subcommand
-    assert_eq!(app.send_message("!todo list").await?.texts(), vec!["todo-list"]);
+    assert_eq!(
+        app.send_message("!todo list").await?.texts(),
+        vec!["todo-list"]
+    );
 
     // Bare group shows subcommand usage automatically
     let usage = app.send_message("!todo").await?;
@@ -96,55 +107,58 @@ async fn test_prefixes_routers_subcommands_args_and_help() -> Result<()> {
 
 #[tokio::test]
 async fn test_guards_checks_and_cooldowns() -> Result<()> {
-    let bot = Client::with_parts(IrisEndpoint::parse("127.0.0.1:3000")?, KvStore::in_memory()?)
-        .prefix("!")
-        .check(Check::is_not_banned())
-        .check(Check::not_self())
-        .command(
-            Command::new("secret", |ctx| async move {
-                ctx.reply("admin-ok").await?;
-                Ok(())
-            })
-            .check(Check::is_admin()),
-        )
-        .command(
-            Command::new("needreply", |ctx| async move {
-                ctx.reply("replied-ok").await?;
-                Ok(())
-            })
-            .check(Check::is_reply()),
-        )
-        .command(
-            Command::new("needparam", |ctx| async move {
-                ctx.reply(format!("p={}", ctx.require_param()?)).await?;
-                Ok(())
-            })
-            .check(Check::has_param()),
-        )
-        .command(
-            Command::new("staff", |ctx| async move {
-                ctx.reply("staff-ok").await?;
-                Ok(())
-            })
-            .check(Check::room_staff()),
-        )
-        .command(
-            Command::new("onlyroom", |ctx| async move {
-                ctx.reply("room-ok").await?;
-                Ok(())
-            })
-            .check(Check::in_rooms([7777])),
-        )
-        .command(
-            Command::new("cool", |ctx| async move {
-                ctx.reply("cool-ok").await?;
-                Ok(())
-            })
-            .check(Check::cooldown_per_user_or_reply(
-                Duration::from_secs(60),
-                "잠시 후 다시 시도하세요.",
-            )),
-        );
+    let bot = Client::with_parts(
+        IrisEndpoint::parse("127.0.0.1:3000")?,
+        KvStore::in_memory()?,
+    )
+    .prefix("!")
+    .check(Check::is_not_banned())
+    .check(Check::not_self())
+    .command(
+        Command::new("secret", |ctx| async move {
+            ctx.reply("admin-ok").await?;
+            Ok(())
+        })
+        .check(Check::is_admin()),
+    )
+    .command(
+        Command::new("needreply", |ctx| async move {
+            ctx.reply("replied-ok").await?;
+            Ok(())
+        })
+        .check(Check::is_reply()),
+    )
+    .command(
+        Command::new("needparam", |ctx| async move {
+            ctx.reply(format!("p={}", ctx.require_param()?)).await?;
+            Ok(())
+        })
+        .check(Check::has_param()),
+    )
+    .command(
+        Command::new("staff", |ctx| async move {
+            ctx.reply("staff-ok").await?;
+            Ok(())
+        })
+        .check(Check::room_staff()),
+    )
+    .command(
+        Command::new("onlyroom", |ctx| async move {
+            ctx.reply("room-ok").await?;
+            Ok(())
+        })
+        .check(Check::in_rooms([7777])),
+    )
+    .command(
+        Command::new("cool", |ctx| async move {
+            ctx.reply("cool-ok").await?;
+            Ok(())
+        })
+        .check(Check::cooldown_per_user_or_reply(
+            Duration::from_secs(60),
+            "잠시 후 다시 시도하세요.",
+        )),
+    );
 
     let app = TestApp::new(bot).await?;
     app.add_admin(42)?;
@@ -163,16 +177,30 @@ async fn test_guards_checks_and_cooldowns() -> Result<()> {
     });
 
     // Non-admin rejected silently
-    assert!(app.send(TestMessage::new("!secret").from(1001, "Alice")).await?.is_empty());
+    assert!(
+        app.send(TestMessage::new("!secret").from(1001, "Alice"))
+            .await?
+            .is_empty()
+    );
     // Admin allowed
     assert_eq!(
-        app.send(TestMessage::new("!secret").from(42, "Boss")).await?.texts(),
+        app.send(TestMessage::new("!secret").from(42, "Boss"))
+            .await?
+            .texts(),
         vec!["admin-ok"]
     );
     // Banned user blocked globally
-    assert!(app.send(TestMessage::new("!cool").from(666, "Troll")).await?.is_empty());
+    assert!(
+        app.send(TestMessage::new("!cool").from(666, "Troll"))
+            .await?
+            .is_empty()
+    );
     // Self message blocked by not_self
-    assert!(app.send(TestMessage::new("!cool").from(999_999, "Bot")).await?.is_empty());
+    assert!(
+        app.send(TestMessage::new("!cool").from(999_999, "Bot"))
+            .await?
+            .is_empty()
+    );
 
     // is_reply sends default Korean prompt when not a reply
     assert_eq!(
@@ -180,7 +208,9 @@ async fn test_guards_checks_and_cooldowns() -> Result<()> {
         vec!["메세지에 답장하여 요청하세요."]
     );
     assert_eq!(
-        app.send(TestMessage::new("!needreply").as_reply_to(123)).await?.texts(),
+        app.send(TestMessage::new("!needreply").as_reply_to(123))
+            .await?
+            .texts(),
         vec!["replied-ok"]
     );
     // Thread reply also satisfies is_reply
@@ -199,9 +229,15 @@ async fn test_guards_checks_and_cooldowns() -> Result<()> {
     );
 
     // room_staff
-    assert!(app.send(TestMessage::new("!staff").from(1001, "Alice")).await?.is_empty());
+    assert!(
+        app.send(TestMessage::new("!staff").from(1001, "Alice"))
+            .await?
+            .is_empty()
+    );
     assert_eq!(
-        app.send(TestMessage::new("!staff").from(500, "HostUser")).await?.texts(),
+        app.send(TestMessage::new("!staff").from(500, "HostUser"))
+            .await?
+            .texts(),
         vec!["staff-ok"]
     );
 
@@ -234,44 +270,47 @@ async fn test_middleware_state_errors_and_regex() -> Result<()> {
     let trait_msgs = Arc::new(AtomicUsize::new(0));
     let trait_ready = Arc::new(AtomicUsize::new(0));
 
-    let bot = Client::with_parts(IrisEndpoint::parse("127.0.0.1:3000")?, KvStore::in_memory()?)
-        .prefix("!")
-        .with_state(state.clone())
-        .event_handler(CountingEventHandler {
-            messages: trait_msgs.clone(),
-            ready_calls: trait_ready,
-        })
-        .middleware(Middleware::new("count", move |ctx, next| {
-            let hits = mw_hits_clone.clone();
-            async move {
-                hits.fetch_add(1, Ordering::Relaxed);
-                next.run(ctx).await
+    let bot = Client::with_parts(
+        IrisEndpoint::parse("127.0.0.1:3000")?,
+        KvStore::in_memory()?,
+    )
+    .prefix("!")
+    .with_state(state.clone())
+    .event_handler(CountingEventHandler {
+        messages: trait_msgs.clone(),
+        ready_calls: trait_ready,
+    })
+    .middleware(Middleware::new("count", move |ctx, next| {
+        let hits = mw_hits_clone.clone();
+        async move {
+            hits.fetch_add(1, Ordering::Relaxed);
+            next.run(ctx).await
+        }
+    }))
+    .on_command("inc", |ctx| async move {
+        let c = ctx.state::<CounterState>()?;
+        let val = c.0.fetch_add(1, Ordering::Relaxed) + 1;
+        ctx.reply(format!("count={val}")).await?;
+        Ok(())
+    })
+    .on_command("boom", |_ctx| async move {
+        bail!("intentional failure");
+    })
+    .on_regex(r"^주사위\s*(\d+)$", |ctx| async move {
+        ctx.reply(format!("rolled:{}", ctx.text())).await?;
+        Ok(())
+    })?
+    .on_error(move |err| {
+        let errors = errors_clone.clone();
+        async move {
+            errors.fetch_add(1, Ordering::Relaxed);
+            if let Some(chat) = err.chat {
+                chat.reply(format!("ERR:{}", err.error)).await?;
             }
-        }))
-        .on_command("inc", |ctx| async move {
-            let c = ctx.state::<CounterState>()?;
-            let val = c.0.fetch_add(1, Ordering::Relaxed) + 1;
-            ctx.reply(format!("count={val}")).await?;
-            Ok(())
-        })
-        .on_command("boom", |_ctx| async move {
-            bail!("intentional failure");
-        })
-        .on_regex(r"^주사위\s*(\d+)$", |ctx| async move {
-            ctx.reply(format!("rolled:{}", ctx.text())).await?;
-            Ok(())
-        })?
-        .on_error(move |err| {
-            let errors = errors_clone.clone();
-            async move {
-                errors.fetch_add(1, Ordering::Relaxed);
-                if let Some(chat) = err.chat {
-                    chat.reply(format!("ERR:{}", err.error)).await?;
-                }
-                // Return an error from on_error to verify no infinite recursion happens.
-                bail!("meta error inside on_error");
-            }
-        });
+            // Return an error from on_error to verify no infinite recursion happens.
+            bail!("meta error inside on_error");
+        }
+    });
 
     let app = TestApp::new(bot).await?;
     assert_eq!(app.send_message("!inc").await?.texts(), vec!["count=1"]);
@@ -293,22 +332,25 @@ async fn test_middleware_state_errors_and_regex() -> Result<()> {
 
 #[tokio::test]
 async fn test_interactive_ask_collector() -> Result<()> {
-    let bot = Client::with_parts(IrisEndpoint::parse("127.0.0.1:3000")?, KvStore::in_memory()?)
-        .prefix("!")
-        .on_command("quiz", |ctx| async move {
-            match ctx.ask("Capital of Korea?", Duration::from_secs(2)).await? {
-                Some(ans) if ans.text().trim() == "Seoul" => {
-                    ctx.reply("Correct!").await?;
-                }
-                Some(_) => {
-                    ctx.reply("Wrong!").await?;
-                }
-                None => {
-                    ctx.reply("Timeout!").await?;
-                }
+    let bot = Client::with_parts(
+        IrisEndpoint::parse("127.0.0.1:3000")?,
+        KvStore::in_memory()?,
+    )
+    .prefix("!")
+    .on_command("quiz", |ctx| async move {
+        match ctx.ask("Capital of Korea?", Duration::from_secs(2)).await? {
+            Some(ans) if ans.text().trim() == "Seoul" => {
+                ctx.reply("Correct!").await?;
             }
-            Ok(())
-        });
+            Some(_) => {
+                ctx.reply("Wrong!").await?;
+            }
+            None => {
+                ctx.reply("Timeout!").await?;
+            }
+        }
+        Ok(())
+    });
 
     let app = TestApp::new(bot).await?;
 
@@ -319,12 +361,20 @@ async fn test_interactive_ask_collector() -> Result<()> {
 
     // Another user's message should NOT satisfy Alice's `ctx.ask`
     app.bot()
-        .handle_raw_event(TestMessage::new("Busan").from(2002, "Bob").into_raw_event(55))
+        .handle_raw_event(
+            TestMessage::new("Busan")
+                .from(2002, "Bob")
+                .into_raw_event(55),
+        )
         .await?;
 
     // Alice answers correctly
     app.bot()
-        .handle_raw_event(TestMessage::new("Seoul").from(1001, "Alice").into_raw_event(56))
+        .handle_raw_event(
+            TestMessage::new("Seoul")
+                .from(1001, "Alice")
+                .into_raw_event(56),
+        )
         .await?;
 
     quiz_handle.await.unwrap()?;

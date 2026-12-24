@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use reqwest::Client;
-use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 use crate::endpoint::IrisEndpoint;
 use crate::error::{Error, Result};
@@ -339,7 +339,11 @@ impl IrisApi {
     /// Get room display name (`GET /room/name/{id}`).
     pub async fn get_room_name(&self, room_id: i64) -> Result<Option<String>> {
         let val: Option<Value> = self.get_payload(&format!("/room/name/{room_id}")).await?;
-        Ok(val.and_then(|v| v.get("name").and_then(|n| n.as_str()).map(ToOwned::to_owned)))
+        Ok(val.and_then(|v| {
+            v.get("name")
+                .and_then(|n| n.as_str())
+                .map(ToOwned::to_owned)
+        }))
     }
 
     /// Get room members (`GET /room/{id}/members`).
@@ -368,7 +372,11 @@ impl IrisApi {
     /// Get user display name (`GET /user/name/{id}`).
     pub async fn get_user_name(&self, user_id: i64) -> Result<Option<String>> {
         let val: Option<Value> = self.get_payload(&format!("/user/name/{user_id}")).await?;
-        Ok(val.and_then(|v| v.get("name").and_then(|n| n.as_str()).map(ToOwned::to_owned)))
+        Ok(val.and_then(|v| {
+            v.get("name")
+                .and_then(|n| n.as_str())
+                .map(ToOwned::to_owned)
+        }))
     }
 
     /// Get reactions attached to a chat log (`GET /reactions/{logId}`).
@@ -406,10 +414,10 @@ impl IrisApi {
         if let Some(v) = query.user_id {
             params.push(("user_id".into(), v.to_string()));
         }
-        if let Some(ref ts) = query.types {
-            if !ts.is_empty() {
-                params.push(("types".into(), ts.join(",")));
-            }
+        if let Some(ref ts) = query.types
+            && !ts.is_empty()
+        {
+            params.push(("types".into(), ts.join(",")));
         }
         if let Some(v) = query.from_created_at {
             params.push(("from_created_at".into(), v.to_string()));

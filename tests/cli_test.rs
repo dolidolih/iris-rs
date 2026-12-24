@@ -75,7 +75,14 @@ async fn test_cli_adhoc_commands_against_mock_server() -> Result<()> {
         .await?;
     assert!(out.status.success());
     let out = Command::new(bin_path())
-        .args(["--url", &url, "send", "--room-name", "DevTeam", "sent by name"])
+        .args([
+            "--url",
+            &url,
+            "send",
+            "--room-name",
+            "DevTeam",
+            "sent by name",
+        ])
         .output()
         .await?;
     assert!(out.status.success());
@@ -137,33 +144,41 @@ async fn test_cli_adhoc_commands_against_mock_server() -> Result<()> {
 
     // 7. Local admin / ban / kv / kakaolink config / service dry-run
     let db_str = db.to_string_lossy().to_string();
-    assert!(Command::new(bin_path())
-        .args(["--db", &db_str, "admin", "add", "12345"])
-        .status()
-        .await?
-        .success());
-    assert!(Command::new(bin_path())
-        .args(["--db", &db_str, "ban", "add", "99999"])
-        .status()
-        .await?
-        .success());
-    assert!(Command::new(bin_path())
-        .args(["--db", &db_str, "kv", "put", "theme", r#"{"mode":"dark"}"#])
-        .status()
-        .await?
-        .success());
-    assert!(Command::new(bin_path())
-        .args([
-            "--db",
-            &db_str,
-            "kakaolink",
-            "config",
-            "MYKEY",
-            "https://ex.com"
-        ])
-        .status()
-        .await?
-        .success());
+    assert!(
+        Command::new(bin_path())
+            .args(["--db", &db_str, "admin", "add", "12345"])
+            .status()
+            .await?
+            .success()
+    );
+    assert!(
+        Command::new(bin_path())
+            .args(["--db", &db_str, "ban", "add", "99999"])
+            .status()
+            .await?
+            .success()
+    );
+    assert!(
+        Command::new(bin_path())
+            .args(["--db", &db_str, "kv", "put", "theme", r#"{"mode":"dark"}"#])
+            .status()
+            .await?
+            .success()
+    );
+    assert!(
+        Command::new(bin_path())
+            .args([
+                "--db",
+                &db_str,
+                "kakaolink",
+                "config",
+                "MYKEY",
+                "https://ex.com"
+            ])
+            .status()
+            .await?
+            .success()
+    );
 
     let kv = KvStore::open(&db)?;
     assert!(kv.is_admin(12345)?);

@@ -53,8 +53,7 @@ impl Next {
     }
 }
 
-type MiddlewareFn =
-    Arc<dyn Fn(ChatContext, Next) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+type MiddlewareFn = Arc<dyn Fn(ChatContext, Next) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 
 /// An async middleware layer wrapping [`ChatContext`] dispatch.
 #[derive(Clone)]

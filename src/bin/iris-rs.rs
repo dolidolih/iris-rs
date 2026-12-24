@@ -1,5 +1,5 @@
 use clap::Parser;
-use iris_rs::cli::{run_cli, Cli};
+use iris_rs::cli::{Cli, run_cli};
 
 #[tokio::main]
 async fn main() {

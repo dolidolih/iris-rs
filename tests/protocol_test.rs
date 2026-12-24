@@ -1,5 +1,5 @@
 use iris_rs::api::{IrisApi, MediaInput, Reaction, RoomMessagesQuery, SearchRequest, SqlQuery};
-use iris_rs::fmt::{read_more, MessageBuilder, Reply};
+use iris_rs::fmt::{MessageBuilder, Reply, read_more};
 use iris_rs::models::{Message, MessageType, OPEN_CHAT_BIT};
 use iris_rs::prelude::*;
 use iris_rs::testing::{MockIrisServer, MockRoom, MockUser, TestApp, TestMessage};
@@ -48,7 +48,10 @@ fn test_message_types_openchat_images_and_formatting() {
         None,
         api.clone(),
     );
-    assert_eq!(list_msg.image_urls(), &["https://a/1.jpg", "https://a/2.jpg"]);
+    assert_eq!(
+        list_msg.image_urls(),
+        &["https://a/1.jpg", "https://a/2.jpg"]
+    );
 
     // OpenChat feed thumbnails (type = 71 + 16384)
     let feed_msg = Message::from_raw_parts(
@@ -124,7 +127,10 @@ async fn test_all_iris_http_endpoints_and_context_navigation() -> Result<()> {
 
     let bulk = api
         .query_bulk(vec![
-            SqlQuery::new("SELECT type FROM chat_rooms WHERE id = ?", vec![json!(2001)]),
+            SqlQuery::new(
+                "SELECT type FROM chat_rooms WHERE id = ?",
+                vec![json!(2001)],
+            ),
             SqlQuery::new(
                 "SELECT link_member_type FROM db2.open_chat_member WHERE user_id = ?",
                 vec![json!(1002)],
@@ -137,8 +143,12 @@ async fn test_all_iris_http_endpoints_and_context_navigation() -> Result<()> {
 
     // Replies (text, thread, image, file)
     api.reply(2001, "hello", Some(42)).await?;
-    api.reply_images(2001, vec![MediaInput::named_image("cat.png", vec![1, 2, 3])], None)
-        .await?;
+    api.reply_images(
+        2001,
+        vec![MediaInput::named_image("cat.png", vec![1, 2, 3])],
+        None,
+    )
+    .await?;
     api.reply_media(2001, MediaInput::document("doc.pdf", vec![4, 5, 6]), None)
         .await?;
     let recorded = server.drain_replies();
@@ -222,7 +232,9 @@ async fn test_all_iris_http_endpoints_and_context_navigation() -> Result<()> {
         .await?;
     assert_eq!(
         replies.texts(),
-        vec!["src=first message|prev=second message|rx=1|del=Some(\"writer\")|hits=1|page=3|mt=MANAGER|rt=MultiChat"]
+        vec![
+            "src=first message|prev=second message|rx=1|del=Some(\"writer\")|hits=1|page=3|mt=MANAGER|rt=MultiChat"
+        ]
     );
 
     Ok(())

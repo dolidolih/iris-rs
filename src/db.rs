@@ -19,7 +19,7 @@
 //! `table_columns`).
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::api::{IrisApi, QueryRow};
 use crate::error::Result;
@@ -590,9 +590,8 @@ impl KakaoDb {
     /// List table names inside a specific attached schema (`"db1"`, `"db2"`, `"db3"`).
     pub async fn tables(&self, schema: &str) -> Result<Vec<String>> {
         validate_ident(schema)?;
-        let sql = format!(
-            "SELECT name FROM {schema}.sqlite_master WHERE type = 'table' ORDER BY name"
-        );
+        let sql =
+            format!("SELECT name FROM {schema}.sqlite_master WHERE type = 'table' ORDER BY name");
         let rows = self.api.query(&sql, vec![]).await?;
         Ok(rows
             .iter()
