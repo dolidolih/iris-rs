@@ -28,13 +28,13 @@ image = ["dep:image"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "fs"] }
-tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "query", "cookies", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
-base64 = "0.22"
+rusqlite = { version = "0.44", features = ["bundled"] }
+base64 = "0.23"
 thiserror = "2"
 tracing = "0.1"
 url = "2"
