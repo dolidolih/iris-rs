@@ -1,0 +1,267 @@
+# iris-rs — AI/LLM Quick Reference
+
+`iris-rs` is an async Rust bot framework and ad-hoc CLI for **Iris** (the Android KakaoTalk DB observer / HTTP+WS bot backend, `github.com/dolidolih/Iris`).
+Its API mirrors modern Discord bot frameworks (`serenity` / `poise` / `axum`): `Client`/`Bot`, composable `Router`, `Command` + subcommand groups, quote-aware `Args`, `Middleware` + `Check`/`Guard`, interactive `ctx.ask` / `ctx.wait_for_*` collectors, shared typed `State`, SQLite `KvStore`, KakaoLink v4.0, and an offline `TestApp` harness.
+
+---
+
+## 1. Crate Import & Core Pattern
+
+```rust
+use iris_rs::prelude::*;
+```
+
+Every handler is an async function or closure with signature:
+```rust
+async fn my_cmd(ctx: ChatContext) -> Result<()>
+```
+`ChatContext` is owned, `Clone` (`Arc`-backed), `Send + Sync + 'static`. Use `?` directly for Iris API, `reqwest`, `serde_json`, `rusqlite`, `std::io`, `regex`, `url`, `KakaoLinkError`, or `bail!("reason")`.
+
+---
+
+## 2. Minimal Bot (Discord `Client` / `Bot` style)
+
+```rust
+use iris_rs::prelude::*;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let iris_url = std::env::var("IRIS_URL").unwrap_or_else(|_| "127.0.0.1:3000".into());
+
+    Client::builder(&iris_url)?
+        .prefix("!")
+        .middleware(Middleware::logger())
+        .check(Check::is_not_banned())
+        .on_command("ping", |ctx| async move {
+            ctx.reply("pong!").await?;
+            Ok(())
+        })
+        .with_help_aliases(["help", "도움말"])
+        .run()
+        .await
+}
+```
+
+---
+
+## 3. Freedom of Architecture
+
+You are NOT locked into one structure. Pick whichever fits the user's request:
+1. **Single-file quick bot**: `Client::builder(url)?.prefix("!").on_command(...).run().await`
+2. **Modular routers (`axum` / Discord Cog style)**: split features into `Router::named("weather")`, compose with `.merge(weather::router())`
+3. **Serenity-style struct handler**: `impl EventHandler for MyBot { ... }` + `.event_handler(MyBot)`
+4. **Pure HTTP client**: `IrisApi::from_url(url)?` (no WebSocket loop needed)
+5. **Ad-hoc CLI / shell scripting**: `iris-rs send`, `iris-rs listen --exec`, `iris-rs history`, `iris-rs search`, `iris-rs query`
+
+---
+
+## 4. Commands, Subcommand Groups & Typed `Args`
+
+```rust
+let todo_cmd = Command::group("todo")
+    .desc("할 일 관리")
+    .subcommand(
+        Command::new("add", |ctx| async move {
+            let item = ctx.require_param()?;
+            let mut items: Vec<String> = ctx.kv().get("todos")?.unwrap_or_default();
+            items.push(item.to_string());
+            ctx.kv().put("todos", &items)?;
+            ctx.reply(format!("추가됨: {item}")).await?;
+            Ok(())
+        })
+        .usage("add <내용>")
+        .desc("할 일을 추가합니다")
+        .check(Check::has_param()),
+    )
+    .subcommand(
+        Command::new("del", |ctx| async move {
+            let mut args = ctx.args();
+            let index: usize = args.require("번호")?;
+            ctx.reply(format!("{index}번 삭제")).await?;
+            Ok(())
+        })
+        .usage("del <번호>"),
+    );
+```
+
+Quote-aware `Args` methods:
+- `args.next_str() -> Option<String>`
+- `args.require_str("name") -> Result<String>`
+- `args.next::<T>() -> Result<Option<T>>` (any `FromStr`)
+- `args.require::<T>("name") -> Result<T>`
+- `args.rest() -> &str`
+- `args.take_flag("--verbose") -> bool`
+- `args.take_option("--room") -> Option<String>`
+
+---
+
+## 5. Checks (`Guard` / `Check`) & Middleware
+
+Built-in `Check` (alias for `Guard`):
+- `Check::has_param()` / `Check::has_param_or_reply("사용법: ...")`
+- `Check::is_reply()` / `Check::is_reply_with_message("...")`
+- `Check::is_admin()` / `Check::is_admin_or_reply("...")`
+- `Check::is_not_banned()`
+- `Check::not_self()`
+- `Check::room_staff()` (OpenChat `HOST` or `MANAGER`)
+- `Check::in_rooms([id1, id2])` / `Check::exclude_rooms([id])`
+- `Check::room_type("MultiChat")`
+- `Check::cooldown_per_user(Duration)` / `Check::cooldown_per_user_or_reply(Duration, "...")`
+- `Check::cooldown_per_room(Duration)`
+- `Check::predicate("name", |ctx| ...)` / `Check::custom("name", |ctx| async move { ... })`
+
+Built-in `Middleware`:
+- `Middleware::logger()` — logs room, sender, event, command, latency
+- `Middleware::ignore_self()` — skips bot's own messages
+- `Middleware::new("name", |ctx, next| async move { ... next.run(ctx).await })`
+
+---
+
+## 6. Interactive Conversations (`wait_for` / `ask`)
+
+```rust
+async fn quiz(ctx: ChatContext) -> Result<()> {
+    if let Some(reply) = ctx.ask("한국의 수도는? (15초)", Duration::from_secs(15)).await? {
+        if reply.text().trim() == "서울" {
+            ctx.reply("정답!").await?;
+        } else {
+            ctx.reply("오답!").await?;
+        }
+    } else {
+        ctx.reply("시간 초과!").await?;
+    }
+    Ok(())
+}
+```
+Also: `ctx.wait_for_message(timeout, pred)`, `ctx.wait_for_room_message(timeout, pred)`, `ctx.wait_for_user_reply(timeout)`.
+
+---
+
+## 7. Sending Replies, Media & Formatting
+
+- `ctx.reply("text").await?`
+- `ctx.reply_read_more("요약 (클릭)", long_body).await?` (KakaoTalk `"전체보기"` fold)
+- `ctx.reply_to(room_id, "text").await?`
+- `ctx.reply_thread("text", thread_id).await?`
+- `ctx.reply_image(MediaInput::file("a.png")).await?` (also `MediaInput::bytes(...)`, `MediaInput::named_image(...)`, `MediaInput::url(...)`)
+- `ctx.reply_images(vec![...]).await?`
+- `ctx.reply_media(MediaInput::video("clip.mp4", bytes)).await?` (also `audio`, `document`)
+- `ctx.reply_file("report.pdf", bytes).await?`
+- Fluent builder: `ctx.send(Reply::builder(MessageBuilder::new().title("상태").field("CPU", "12%")).thread(tid)).await?`
+
+---
+
+## 8. Context Inspection & Iris v0.36 APIs
+
+On `ChatContext`:
+- `ctx.room.id`, `ctx.room.name`, `ctx.room.room_type().await`, `ctx.room.members().await`, `ctx.room.messages(&query).await`
+- `ctx.sender.id`, `ctx.sender_name()`, `ctx.sender.name().await`, `ctx.sender.member_type().await`, `ctx.sender.avatar().url().await`, `ctx.sender.avatar().bytes().await`
+- `ctx.message.id`, `ctx.message.msg`, `ctx.message.msg_type`, `ctx.message.base_type()`, `ctx.message.is_openchat()`, `ctx.message.type_name()`, `ctx.message.is_reply()`, `ctx.message.image_urls()`, `ctx.message.image`
+- `ctx.get_source().await?` (replied-to message)
+- `ctx.get_previous_chat(n).await?` / `ctx.get_next_chat(n).await?`
+- `ctx.get_reactions().await?` / `ctx.get_deleted_recovery().await?`
+- `ctx.kv()` (`KvStore` — SQLite `iris.db`), `ctx.state::<T>()?`, `ctx.api()` (`IrisApi`)
+
+On `IrisApi`:
+- `reply`, `reply_images`, `reply_media`
+- `query`, `query_bulk`, `decrypt`, `search(&SearchRequest)`
+- `get_config`, `get_aot`, `set_webhook_endpoint`, `set_bot_name`, `set_db_polling_rate`, `set_message_send_rate`, `set_bot_port`, `set_broadcast_types`, `set_extension_enabled`, `set_system_events_enabled`
+- `list_rooms`, `get_room_meta`, `get_room_name`, `get_room_members`, `get_room_links`
+- `get_user`, `get_user_name`, `get_reactions`
+- `get_room_messages`, `get_chat`, `get_deleted_chat`, `get_previous_frame`, `get_next_frame`, `purge_chat_logs`
+- `process_status`, `process_command`, `dashboard_status`, `openapi_spec`
+
+---
+
+## 9. Shared State, Scheduler & KakaoLink
+
+```rust
+let bot = Client::builder(&iris_url)?
+    .with_state(reqwest::Client::new())
+    .every("hourly-ping", Duration::from_secs(3600), |app| async move {
+        app.send_text(123456789, "정시 알림!").await?;
+        Ok(())
+    });
+```
+
+KakaoLink (feature `kakaolink`, enabled by default):
+```rust
+let link = IrisLink::from_kv(&iris_url, bot.kv_store())?; // or IrisLink::new(&iris_url, app_key, origin)?
+link.send_simple("내 채팅방", 12345, serde_json::json!({"key": "value"})).await?;
+```
+
+---
+
+## 10. Offline Unit Testing with `TestApp` (No Android Device Needed!)
+
+Always verify new features with `cargo test` using `iris_rs::testing::{TestApp, TestMessage}`:
+
+```rust
+#[tokio::test]
+async fn test_my_bot() -> Result<()> {
+    let app = TestApp::new(build_bot("127.0.0.1:3000")?).await?;
+    let replies = app.send_message("!ping").await?;
+    assert_eq!(replies.texts(), vec!["pong!"]);
+
+    // Test admin command
+    app.add_admin(42)?;
+    let replies = app.send(TestMessage::new("!admin-only").from(42, "Admin")).await?;
+    assert!(!replies.is_empty());
+    Ok(())
+}
+```
+
+---
+
+## 11. Ad-Hoc `iris-rs` CLI Quick Reference
+
+All commands honor `--url <IRIS_URL>` (or `IRIS_URL` / `.env`) and `--json` / `--format <text|json|jsonl|compact>`.
+
+- `iris-rs doctor` — Check Iris daemon status, WS connectivity, `bot_id_resolved`, SQLCipher
+- `iris-rs rooms [--limit 30] [--search "개발"] [--members <room_id>]`
+- `iris-rs send <room_id> "안녕"` or `echo "hi" | iris-rs send --room-name "개발팀" --image pic.png`
+- `iris-rs listen [--format jsonl] [--room <id|name>] [--origin MSG] [--match <regex>] [--count N] [--exec '<sh>']`
+  - `--exec` injects env vars: `IRIS_ROOM_ID`, `IRIS_ROOM_NAME`, `IRIS_SENDER_ID`, `IRIS_SENDER_NAME`, `IRIS_MSG`, `IRIS_MSG_ID`, `IRIS_ORIGIN`, `IRIS_EVENT_JSON`
+- `iris-rs history <room_id> [--limit 20] [--before <id>] [--user <uid>] [--types text,photo]`
+- `iris-rs msg <log_id> [--prev 1 | --next 1 | --reactions | --deleted]`
+- `iris-rs search "키워드" [--room <room_id>] [--limit 20]`
+- `iris-rs query "SELECT id, name FROM chat_rooms LIMIT 5"`
+- `iris-rs kakaolink config <app_key> <origin>` / `iris-rs kakaolink send "방이름" 12345 --args '{"k":"v"}'`
+- `iris-rs config get` / `iris-rs config set <key> <value>`
+- `iris-rs admin add|del|list`, `iris-rs ban add|del|list`, `iris-rs kv get|put|del|list|search`
+- `iris-rs init [dir] [--template modular|minimal]`
+- `iris-rs service create|start|stop|restart|status`
+- `iris-rs schema [--live] [--table db1.chat_logs]` — Print KakaoTalk 26.10+ DB schema cheatsheet or introspect live DB tables/columns
+- `iris-rs llms` — Print this reference
+
+---
+
+## 12. KakaoTalk 26.10+ & Iris DB Structure Hints (CRITICAL for SQL)
+
+Full reference: `docs/kakao_db_schema.md` (or run `iris-rs schema` / `iris-rs schema --live`).
+
+**ATTACH topology inside `POST /query`:**
+- `main` = `:memory:` (empty — query `db1.sqlite_master`, `db2.sqlite_master`, `db3.sqlite_master`, NOT `sqlite_master`)
+- `db1` (`KakaoTalk.db`): `chat_logs`, `chat_rooms`, `chat_threads`, `chat_sending_logs`, `warehouse_info`
+- `db2` (`KakaoTalk2.db`): `open_link`, `open_profile`, `open_chat_member`, `chat_log_meta` (`type=2` = reactions), `chat_log_bookmarks`, `url_log`, `recent_sent_file`, `recommended_friends`
+- `db3` (`multi_profile_database.db`): `multi_profiles`, `multi_profile_designated`, `ddays`
+- **Encrypted SQLCipher DBs (NOT in `/query`!)**:
+  - `db2.friends` was **removed in KakaoTalk 26.7.2+ / 26.10.1** → use `ctx.api().get_user(id)` / `ctx.api().get_user_name(id)` (`crypto_user_database`)
+  - Full-text message search → use `ctx.api().search(&SearchRequest::new(...))` (`crypto_database`)
+
+**Auto-decryption rules for raw `POST /query`:**
+- `db1.chat_logs`: MUST `SELECT` both `user_id` AND `v` alongside `message`/`attachment` or Iris cannot auto-decrypt them!
+- `db2.open_chat_member`: MUST `SELECT` `enc` alongside `nickname`/`profile_image_url`!
+- Joins (`chat_log_meta.log_id`, `src_logId`, `prev_id`, `thread_id`, `/chat/{id}`, `/reactions/{id}`) use snowflake **`chat_logs.id`** (NOT `_id`).
+
+**Prefer typed `ctx.db()` (`iris_rs::db::KakaoDb`) helpers:**
+- `ctx.db().recent_logs(room_id, limit).await?` (auto-decrypted `Vec<ChatLogRecord>`)
+- `ctx.db().logs_by_user(room_id, user_id, limit).await?`
+- `ctx.db().logs_since(room_id, since_epoch_sec, limit).await?`
+- `ctx.db().room_info(room_id).await?` (`Option<ChatRoomRecord>` with parsed `active_member_ids`, `room_type`, `link_id`, `private_name`)
+- `ctx.db().room_threads(room_id, limit).await?` (`Vec<ChatThreadRecord>`)
+- `ctx.db().open_link(link_id).await?` / `ctx.db().open_chat_members(link_id, limit).await?`
+- `ctx.db().log_meta(room_id, log_id).await?` / `ctx.db().room_message_stats(room_id, since_epoch, limit).await?`
+- Live introspection: `ctx.db().attached_databases().await?`, `ctx.db().tables("db1").await?`, `ctx.db().table_columns("db1", "chat_logs").await?`
+- Constants: `iris_rs::db::tables::*` & `iris_rs::db::cols::*`
+

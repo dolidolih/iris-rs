@@ -1,0 +1,8 @@
+/target
+Cargo.lock
+iris.db
+iris.db-journal
+iris.db-wal
+iris.db-shm
+.env
+*.log

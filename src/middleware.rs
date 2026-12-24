@@ -1,0 +1,127 @@
+//! Composable async middleware pipeline (`axum` / `grammY` / `tower` style).
+//!
+//! Middleware wraps event/command dispatch, allowing AI-generated bots to add
+//! logging, timing, error recovery, rate limiting, metrics, or request filtering cleanly.
+//!
+//! # Example
+//! ```rust
+//! use iris_rs::prelude::*;
+//!
+//! let timing = Middleware::new("timing", |ctx, next| async move {
+//!     let start = std::time::Instant::now();
+//!     let res = next.run(ctx.clone()).await;
+//!     tracing::info!(cmd = ctx.command(), elapsed_ms = start.elapsed().as_millis(), "handled");
+//!     res
+//! });
+//! ```
+
+use std::future::Future;
+use std::sync::Arc;
+
+use crate::error::Result;
+use crate::guard::BoxFuture;
+use crate::models::ChatContext;
+
+/// Continuation representing the remaining middleware chain and final dispatch step.
+pub struct Next {
+    middlewares: Arc<[Middleware]>,
+    index: usize,
+    inner: Arc<dyn Fn(ChatContext) -> BoxFuture<'static, Result<()>> + Send + Sync>,
+}
+
+impl Next {
+    pub(crate) fn new<F, Fut>(middlewares: Arc<[Middleware]>, inner: F) -> Self
+    where
+        F: Fn(ChatContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        Self {
+            middlewares,
+            index: 0,
+            inner: Arc::new(move |ctx| Box::pin(inner(ctx))),
+        }
+    }
+
+    /// Invoke the next middleware in the chain (or the target handler if at the end).
+    pub async fn run(mut self, ctx: ChatContext) -> Result<()> {
+        if let Some(mw) = self.middlewares.get(self.index).cloned() {
+            self.index += 1;
+            (mw.func)(ctx, self).await
+        } else {
+            (self.inner)(ctx).await
+        }
+    }
+}
+
+type MiddlewareFn =
+    Arc<dyn Fn(ChatContext, Next) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+
+/// An async middleware layer wrapping [`ChatContext`] dispatch.
+#[derive(Clone)]
+pub struct Middleware {
+    name: String,
+    func: MiddlewareFn,
+}
+
+impl std::fmt::Debug for Middleware {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Middleware")
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+impl Middleware {
+    /// Construct a custom async middleware.
+    pub fn new<F, Fut>(name: impl Into<String>, func: F) -> Self
+    where
+        F: Fn(ChatContext, Next) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        Self {
+            name: name.into(),
+            func: Arc::new(move |ctx, next| Box::pin(func(ctx, next))),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Built-in structured tracing logger middleware recording room, sender, event, and latency.
+    pub fn logger() -> Self {
+        Self::new("logger", |ctx, next| async move {
+            let start = std::time::Instant::now();
+            let room_id = ctx.room.id;
+            let room_name = ctx.room.name.clone();
+            let sender_id = ctx.sender.id;
+            let sender_name = ctx.sender_name().to_owned();
+            let event = ctx.event;
+            let cmd = ctx.command().to_owned();
+
+            let res = next.run(ctx).await;
+            tracing::info!(
+                room_id,
+                room = %room_name,
+                sender_id,
+                sender = %sender_name,
+                %event,
+                cmd = %cmd,
+                elapsed_ms = start.elapsed().as_millis() as u64,
+                ok = res.is_ok(),
+                "dispatched Iris event"
+            );
+            res
+        })
+    }
+
+    /// Built-in middleware that skips all events sent by the bot itself.
+    pub fn ignore_self() -> Self {
+        Self::new("ignore_self", |ctx, next| async move {
+            if ctx.is_from_bot() {
+                return Ok(());
+            }
+            next.run(ctx).await
+        })
+    }
+}
