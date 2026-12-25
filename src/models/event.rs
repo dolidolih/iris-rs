@@ -63,7 +63,7 @@ pub enum EventKind {
     DelMember,
     /// Message deletion marker (`v.origin` is `"SYNCDLMSG"` or `"SYNCMODMSG"`).
     Deleted,
-    /// Bot's own outgoing message stored in DB (`v.origin == "WRITE"`).
+    /// Bot's own outgoing message stored in DB (`v.origin == "WRITE"` or `"POST"`).
     SelfMessage,
     /// Feed/system notice (`v.origin == "FEED"`).
     Feed,
@@ -81,7 +81,7 @@ impl EventKind {
             "NEWMEM" => Self::NewMember,
             "DELMEM" => Self::DelMember,
             "SYNCDLMSG" | "SYNCMODMSG" => Self::Deleted,
-            "WRITE" => Self::SelfMessage,
+            "WRITE" | "POST" => Self::SelfMessage,
             "FEED" => Self::Feed,
             _ => Self::Unknown,
         }
@@ -139,7 +139,7 @@ impl MessageType {
             return "unknown";
         }
         match origin {
-            "WRITE" => "current_user",
+            "WRITE" | "POST" => "current_user",
             "MCHATLOGS" => "mchatlog",
             "SYNCMSG" => "syncmsg",
             "MSG" => match Self::base_type(type_code) {

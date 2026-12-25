@@ -6,6 +6,7 @@ mod message;
 mod room;
 mod user;
 
+pub(crate) use context::ExclusiveWaiters;
 pub use context::{AppContext, ChatContext, CommandInfo, ErrorContext, StateMap};
 pub use event::{EventKind, MessageExtension, MessageType, OPEN_CHAT_BIT, RawIrisEvent};
 pub use message::{ChatImage, Message};

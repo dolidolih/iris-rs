@@ -21,21 +21,38 @@ use crate::models::RawIrisEvent;
 
 pub use types::*;
 
+/// Default maximum download size for external media / text fetches (50 MiB).
+pub const DEFAULT_MAX_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
+/// Default HTTP request timeout (30 seconds).
+pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default retry count for transient idempotent GET errors.
+pub const DEFAULT_MAX_GET_RETRIES: u32 = 2;
+
 /// Async client for communicating with an Iris HTTP server.
 #[derive(Debug, Clone)]
 pub struct IrisApi {
     endpoint: IrisEndpoint,
     http: Client,
+    timeout: Duration,
+    max_download_bytes: usize,
+    max_get_retries: u32,
 }
 
 impl IrisApi {
     /// Create a new `IrisApi` targeting the given endpoint (e.g. `"127.0.0.1:3000"`).
     pub fn new(endpoint: IrisEndpoint) -> Self {
+        let timeout = DEFAULT_HTTP_TIMEOUT;
         let http = Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(timeout)
             .build()
             .expect("failed to build reqwest client");
-        Self { endpoint, http }
+        Self {
+            endpoint,
+            http,
+            timeout,
+            max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
+            max_get_retries: DEFAULT_MAX_GET_RETRIES,
+        }
     }
 
     /// Create an `IrisApi` from an endpoint string.
@@ -45,7 +62,64 @@ impl IrisApi {
 
     /// Create an `IrisApi` with a custom `reqwest::Client`.
     pub fn with_client(endpoint: IrisEndpoint, http: Client) -> Self {
-        Self { endpoint, http }
+        Self {
+            endpoint,
+            http,
+            timeout: DEFAULT_HTTP_TIMEOUT,
+            max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
+            max_get_retries: DEFAULT_MAX_GET_RETRIES,
+        }
+    }
+
+    /// Clone this client targeting a different [`IrisEndpoint`] while keeping timeout,
+    /// download size limit, retry count, and HTTP pool settings.
+    pub fn with_endpoint(&self, endpoint: IrisEndpoint) -> Self {
+        Self {
+            endpoint,
+            http: self.http.clone(),
+            timeout: self.timeout,
+            max_download_bytes: self.max_download_bytes,
+            max_get_retries: self.max_get_retries,
+        }
+    }
+
+    /// Configure the HTTP request timeout (rebuilds the internal `reqwest::Client`).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        let timeout = timeout.max(Duration::from_millis(100));
+        self.timeout = timeout;
+        self.http = Client::builder()
+            .timeout(timeout)
+            .build()
+            .expect("failed to build reqwest client");
+        self
+    }
+
+    /// Configure the maximum allowed response body size in bytes for [`IrisApi::fetch_bytes`]
+    /// and [`MediaInput::Url`] downloads (default: 50 MiB).
+    pub fn with_max_download_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_download_bytes = max_bytes.max(1);
+        self
+    }
+
+    /// Configure how many times transient idempotent GET requests are retried (default: 2).
+    pub fn with_max_get_retries(mut self, retries: u32) -> Self {
+        self.max_get_retries = retries;
+        self
+    }
+
+    /// Configured HTTP timeout.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Configured maximum download byte limit.
+    pub fn max_download_bytes(&self) -> usize {
+        self.max_download_bytes
+    }
+
+    /// Configured retry count for transient GET requests.
+    pub fn max_get_retries(&self) -> u32 {
+        self.max_get_retries
     }
 
     /// Access the normalized [`IrisEndpoint`].
@@ -63,7 +137,8 @@ impl IrisApi {
         crate::db::KakaoDb::new(self.clone())
     }
 
-    /// Download arbitrary bytes from an external URL (e.g. KakaoTalk CDN media/avatars).
+    /// Download arbitrary bytes from an external URL (e.g. KakaoTalk CDN media/avatars),
+    /// enforcing [`IrisApi::max_download_bytes`].
     pub async fn fetch_bytes(&self, url: &str) -> Result<Bytes> {
         let resp = self.http.get(url).send().await?;
         let status = resp.status();
@@ -73,7 +148,8 @@ impl IrisApi {
                 message: format!("failed to fetch {url}: HTTP {status}"),
             });
         }
-        Ok(resp.bytes().await?)
+        let bytes = read_bounded_body(resp, self.max_download_bytes, url).await?;
+        Ok(Bytes::from(bytes))
     }
 
     /// Download UTF-8 text from an external URL (e.g. long KakaoTalk messages >3900 chars).
@@ -99,7 +175,7 @@ impl IrisApi {
         if let Some(tid) = thread_id {
             body["threadId"] = Value::String(tid.to_string());
         }
-        self.post_json("/reply", &body).await
+        self.post_api_response("/reply", &body).await
     }
 
     /// Send one or more images to a room (`POST /reply` with `type: "image_multiple"`).
@@ -118,7 +194,9 @@ impl IrisApi {
 
         let mut encoded = Vec::with_capacity(images.len());
         for img in images {
-            let resolved = img.resolve(&self.http, MediaKind::Image).await?;
+            let resolved = img
+                .resolve(&self.http, MediaKind::Image, self.max_download_bytes)
+                .await?;
             encoded.push(resolved.to_image_element());
         }
 
@@ -130,7 +208,7 @@ impl IrisApi {
         if let Some(tid) = thread_id {
             body["threadId"] = Value::String(tid.to_string());
         }
-        self.post_json("/reply", &body).await
+        self.post_api_response("/reply", &body).await
     }
 
     /// Send a single media attachment (image, video, audio, or arbitrary file) via `POST /reply`.
@@ -143,7 +221,9 @@ impl IrisApi {
         media: MediaInput,
         thread_id: Option<i64>,
     ) -> Result<ApiResponse> {
-        let resolved = media.resolve(&self.http, MediaKind::File).await?;
+        let resolved = media
+            .resolve(&self.http, MediaKind::File, self.max_download_bytes)
+            .await?;
         if resolved.kind == MediaKind::Image {
             let mut body = json!({
                 "type": "image_multiple",
@@ -153,7 +233,7 @@ impl IrisApi {
             if let Some(tid) = thread_id {
                 body["threadId"] = Value::String(tid.to_string());
             }
-            return self.post_json("/reply", &body).await;
+            return self.post_api_response("/reply", &body).await;
         }
 
         let mut body = json!({
@@ -164,7 +244,7 @@ impl IrisApi {
         if let Some(tid) = thread_id {
             body["threadId"] = Value::String(tid.to_string());
         }
-        self.post_json("/reply", &body).await
+        self.post_api_response("/reply", &body).await
     }
 
     // ── Database Query & Decryption ────────────────────────────────────────────
@@ -191,17 +271,21 @@ impl IrisApi {
     /// Execute multiple SQL queries in a single round-trip (`POST /query` bulk mode, Iris v0.36+).
     ///
     /// Automatically falls back to individual `/query` requests if connected to an older Iris server
-    /// that does not yet support bulk `queries`.
+    /// that does not yet support bulk `queries` (whether it responds with HTTP 200 or 400/500).
     pub async fn query_bulk(&self, queries: Vec<SqlQuery>) -> Result<Vec<Vec<QueryRow>>> {
         let body = json!({ "queries": queries });
-        let raw: Value = self.post_json("/query", &body).await?;
+        let raw: Value = match self.post_json("/query", &body).await {
+            Ok(v) => v,
+            Err(Error::Api { message, .. })
+                if message.to_ascii_lowercase().contains("missing query") =>
+            {
+                return self.query_bulk_fallback(queries).await;
+            }
+            Err(err) => return Err(err),
+        };
         if let Some(err) = raw.get("error").and_then(Value::as_str) {
             if err.to_ascii_lowercase().contains("missing query") {
-                let mut results = Vec::with_capacity(queries.len());
-                for q in queries {
-                    results.push(self.query(&q.query, q.bind).await?);
-                }
-                return Ok(results);
+                return self.query_bulk_fallback(queries).await;
             }
             return Err(Error::Api {
                 status: 200,
@@ -210,6 +294,14 @@ impl IrisApi {
         }
         let resp: BulkQueryResponse = serde_json::from_value(raw)?;
         Ok(resp.data)
+    }
+
+    async fn query_bulk_fallback(&self, queries: Vec<SqlQuery>) -> Result<Vec<Vec<QueryRow>>> {
+        let mut results = Vec::with_capacity(queries.len());
+        for q in queries {
+            results.push(self.query(&q.query, q.bind).await?);
+        }
+        Ok(results)
     }
 
     /// Decrypt a KakaoTalk ciphertext payload (`POST /decrypt`).
@@ -271,51 +363,51 @@ impl IrisApi {
 
     /// Update webhook forwarding endpoint (`POST /config/endpoint`).
     pub async fn set_webhook_endpoint(&self, endpoint: &str) -> Result<ApiResponse> {
-        self.post_json("/config/endpoint", &json!({ "endpoint": endpoint }))
+        self.post_api_response("/config/endpoint", &json!({ "endpoint": endpoint }))
             .await
     }
 
     /// Update bot display name (`POST /config/botname`).
     pub async fn set_bot_name(&self, botname: &str) -> Result<ApiResponse> {
-        self.post_json("/config/botname", &json!({ "botname": botname }))
+        self.post_api_response("/config/botname", &json!({ "botname": botname }))
             .await
     }
 
     /// Update DB polling rate in milliseconds (`POST /config/dbrate`).
     pub async fn set_db_polling_rate(&self, rate_ms: i64) -> Result<ApiResponse> {
         // Iris's ConfigRequest uses LongAsStringSerializer for `rate`.
-        self.post_json("/config/dbrate", &json!({ "rate": rate_ms.to_string() }))
+        self.post_api_response("/config/dbrate", &json!({ "rate": rate_ms.to_string() }))
             .await
     }
 
     /// Update message send rate in milliseconds (`POST /config/sendrate`).
     pub async fn set_message_send_rate(&self, rate_ms: i64) -> Result<ApiResponse> {
-        self.post_json("/config/sendrate", &json!({ "rate": rate_ms.to_string() }))
+        self.post_api_response("/config/sendrate", &json!({ "rate": rate_ms.to_string() }))
             .await
     }
 
     /// Update Iris HTTP server port (`POST /config/botport`, applies on restart).
     pub async fn set_bot_port(&self, port: u16) -> Result<ApiResponse> {
         // Iris's ConfigRequest uses IntAsStringSerializer for `port`.
-        self.post_json("/config/botport", &json!({ "port": port.to_string() }))
+        self.post_api_response("/config/botport", &json!({ "port": port.to_string() }))
             .await
     }
 
     /// Configure broadcast message type filter (`POST /config/types`). Empty slice clears filter.
     pub async fn set_broadcast_types(&self, types: &[&str]) -> Result<ApiResponse> {
-        self.post_json("/config/types", &json!({ "types": types }))
+        self.post_api_response("/config/types", &json!({ "types": types }))
             .await
     }
 
     /// Toggle `extension` metadata block in `/ws` and webhook frames (`POST /config/extension`).
     pub async fn set_extension_enabled(&self, enable: bool) -> Result<ApiResponse> {
-        self.post_json("/config/extension", &json!({ "enable": enable }))
+        self.post_api_response("/config/extension", &json!({ "enable": enable }))
             .await
     }
 
     /// Toggle system event broadcasting (`POST /config/systemevents`).
     pub async fn set_system_events_enabled(&self, enable: bool) -> Result<ApiResponse> {
-        self.post_json("/config/systemevents", &json!({ "enable": enable }))
+        self.post_api_response("/config/systemevents", &json!({ "enable": enable }))
             .await
     }
 
@@ -427,8 +519,7 @@ impl IrisApi {
         }
 
         let url = self.endpoint.url(&format!("/chat/{room_id}/messages"));
-        let resp = self.http.get(&url).query(&params).send().await?;
-        let env: PayloadEnvelope<MessagePage> = Self::parse_response(resp).await?;
+        let env: PayloadEnvelope<MessagePage> = self.send_get_with_retry(&url, &params).await?;
         Self::unwrap_payload(env)?.ok_or_else(|| Error::Api {
             status: 200,
             message: "empty message page payload".into(),
@@ -502,7 +593,7 @@ impl IrisApi {
 
     /// Send a daemon lifecycle command (`"stop"` or `"restart"`) to `POST /process-command`.
     pub async fn process_command(&self, command: &str) -> Result<ApiResponse> {
-        self.post_json("/process-command", &json!({ "command": command }))
+        self.post_api_response("/process-command", &json!({ "command": command }))
             .await
     }
 
@@ -519,8 +610,61 @@ impl IrisApi {
     // ── Internal HTTP Helpers ──────────────────────────────────────────────────
 
     async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let resp = self.http.get(self.endpoint.url(path)).send().await?;
-        Self::parse_response(resp).await
+        let url = self.endpoint.url(path);
+        self.send_get_with_retry(&url, &[]).await
+    }
+
+    async fn send_get_with_retry<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        query: &[(String, String)],
+    ) -> Result<T> {
+        let mut attempt: u32 = 0;
+        loop {
+            let mut req = self.http.get(url);
+            if !query.is_empty() {
+                req = req.query(query);
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if matches!(status.as_u16(), 502..=504) && attempt < self.max_get_retries {
+                        attempt += 1;
+                        let backoff = Duration::from_millis(150 * (1u64 << (attempt - 1)));
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    return Self::parse_response(resp).await;
+                }
+                Err(err) => {
+                    let transient = err.is_timeout() || err.is_connect() || err.is_request();
+                    if transient && attempt < self.max_get_retries {
+                        attempt += 1;
+                        let backoff = Duration::from_millis(150 * (1u64 << (attempt - 1)));
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+            }
+        }
+    }
+
+    async fn post_api_response<B: serde::Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<ApiResponse> {
+        let resp: ApiResponse = self.post_json(path, body).await?;
+        if !resp.success {
+            return Err(Error::Api {
+                status: 200,
+                message: resp
+                    .message
+                    .unwrap_or_else(|| format!("Iris {path} returned success=false")),
+            });
+        }
+        Ok(resp)
     }
 
     async fn post_json<B: serde::Serialize, T: DeserializeOwned>(

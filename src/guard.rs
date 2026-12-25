@@ -35,6 +35,7 @@ impl GuardOutcome {
 }
 
 type GuardFn = Arc<dyn Fn(&ChatContext) -> BoxFuture<'_, Result<GuardOutcome>> + Send + Sync>;
+type CommitFn = Arc<dyn Fn(&ChatContext) -> Result<GuardOutcome> + Send + Sync>;
 
 /// Declarative pre-check attached to a [`crate::Bot`], [`crate::Router`], or [`crate::Command`].
 ///
@@ -43,6 +44,9 @@ type GuardFn = Arc<dyn Fn(&ChatContext) -> BoxFuture<'_, Result<GuardOutcome>> +
 pub struct Guard {
     name: String,
     check: GuardFn,
+    /// Optional second-phase commit for stateful guards (e.g. cooldowns) so earlier
+    /// cooldown guards are NOT consumed when a later guard in the chain denies.
+    commit: Option<CommitFn>,
 }
 
 /// Discord-style alias for [`Guard`].
@@ -60,9 +64,29 @@ impl Guard {
         &self.name
     }
 
-    /// Evaluate the guard against a [`ChatContext`].
+    /// Evaluate the guard against a [`ChatContext`] (including committing stateful guards).
     pub async fn check(&self, ctx: &ChatContext) -> Result<GuardOutcome> {
+        let outcome = (self.check)(ctx).await?;
+        if outcome != GuardOutcome::Allow {
+            return Ok(outcome);
+        }
+        if let Some(ref commit) = self.commit {
+            return commit(ctx);
+        }
+        Ok(GuardOutcome::Allow)
+    }
+
+    /// Evaluate without committing stateful side effects (used by chained guard pipelines).
+    pub(crate) async fn check_staged(&self, ctx: &ChatContext) -> Result<GuardOutcome> {
         (self.check)(ctx).await
+    }
+
+    /// Commit any stateful side effects once all guards in a chain have allowed execution.
+    pub(crate) fn commit_staged(&self, ctx: &ChatContext) -> Result<GuardOutcome> {
+        match &self.commit {
+            Some(commit) => commit(ctx),
+            None => Ok(GuardOutcome::Allow),
+        }
     }
 
     /// Create a guard from a synchronous boolean predicate.
@@ -82,6 +106,7 @@ impl Guard {
                     }
                 })
             }),
+            commit: None,
         }
     }
 
@@ -97,6 +122,7 @@ impl Guard {
                 let owned = ctx.clone();
                 Box::pin(func(owned))
             }),
+            commit: None,
         }
     }
 
@@ -130,6 +156,7 @@ impl Guard {
                     }
                 })
             }),
+            commit: None,
         }
     }
 
@@ -155,6 +182,7 @@ impl Guard {
                     }
                 })
             }),
+            commit: None,
         }
     }
 
@@ -165,7 +193,7 @@ impl Guard {
             check: Arc::new(|ctx| {
                 let ctx = ctx.clone();
                 Box::pin(async move {
-                    let admins = ctx.kv().admins()?;
+                    let admins = ctx.kv().admins_async().await?;
                     if admins.is_empty() {
                         tracing::warn!(
                             "admin list is empty during is_admin check; run `iris-rs admin add <user_id>`"
@@ -178,6 +206,7 @@ impl Guard {
                     }
                 })
             }),
+            commit: None,
         }
     }
 
@@ -190,13 +219,14 @@ impl Guard {
                 let ctx = ctx.clone();
                 let msg = msg.clone();
                 Box::pin(async move {
-                    if ctx.kv().is_admin(ctx.sender.id)? {
+                    if ctx.kv().is_admin_async(ctx.sender.id).await? {
                         Ok(GuardOutcome::Allow)
                     } else {
                         Ok(GuardOutcome::deny_with_reply(msg))
                     }
                 })
             }),
+            commit: None,
         }
     }
 
@@ -207,13 +237,14 @@ impl Guard {
             check: Arc::new(|ctx| {
                 let ctx = ctx.clone();
                 Box::pin(async move {
-                    if ctx.kv().is_banned(ctx.sender.id)? {
+                    if ctx.kv().is_banned_async(ctx.sender.id).await? {
                         Ok(GuardOutcome::deny())
                     } else {
                         Ok(GuardOutcome::Allow)
                     }
                 })
             }),
+            commit: None,
         }
     }
 
@@ -236,6 +267,7 @@ impl Guard {
                     }
                 })
             }),
+            commit: None,
         }
     }
 
@@ -267,6 +299,7 @@ impl Guard {
                     }
                 })
             }),
+            commit: None,
         }
     }
 
@@ -285,29 +318,45 @@ impl Guard {
         Self::cooldown_inner("cooldown_per_room", duration, true, None)
     }
 
+    /// Rate-limit a command/plugin per chat room with a custom notice reply when rate-limited.
+    pub fn cooldown_per_room_or_reply(duration: Duration, reply_msg: impl Into<String>) -> Self {
+        Self::cooldown_inner("cooldown_per_room", duration, true, Some(reply_msg.into()))
+    }
+
     fn cooldown_inner(
         name: &'static str,
         duration: Duration,
         by_room: bool,
         deny_msg: Option<String>,
     ) -> Self {
-        let timestamps: Arc<Mutex<HashMap<i64, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
+        struct CooldownState {
+            timestamps: HashMap<i64, Instant>,
+            last_prune: Instant,
+        }
+        let state = Arc::new(Mutex::new(CooldownState {
+            timestamps: HashMap::new(),
+            last_prune: Instant::now(),
+        }));
+        let check_state = state.clone();
+        let check_deny = deny_msg.clone();
+        let commit_state = state;
+        let commit_deny = deny_msg;
+
         Self {
             name: name.into(),
+            // Phase 1: check without consuming cooldown yet (so a subsequent guard failure
+            // such as `has_param` does not penalize the user).
             check: Arc::new(move |ctx| {
                 let key = if by_room { ctx.room.id } else { ctx.sender.id };
                 let allowed = {
-                    let mut map = timestamps.lock().expect("cooldown mutex poisoned");
+                    let st = check_state.lock().unwrap_or_else(|e| e.into_inner());
                     let now = Instant::now();
-                    match map.get(&key) {
-                        Some(&last) if now.duration_since(last) < duration => false,
-                        _ => {
-                            map.insert(key, now);
-                            true
-                        }
-                    }
+                    !matches!(
+                        st.timestamps.get(&key),
+                        Some(&last) if now.duration_since(last) < duration
+                    )
                 };
-                let deny_msg = deny_msg.clone();
+                let deny_msg = check_deny.clone();
                 Box::pin(async move {
                     if allowed {
                         Ok(GuardOutcome::Allow)
@@ -316,6 +365,28 @@ impl Guard {
                     }
                 })
             }),
+            // Phase 2: atomically re-check, record timestamp, and periodically prune expired keys.
+            commit: Some(Arc::new(move |ctx| {
+                let key = if by_room { ctx.room.id } else { ctx.sender.id };
+                let mut st = commit_state.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                if let Some(&last) = st.timestamps.get(&key)
+                    && now.duration_since(last) < duration
+                {
+                    return Ok(GuardOutcome::Deny(commit_deny.clone()));
+                }
+                // Evict expired entries periodically to prevent unbounded memory growth.
+                if st.timestamps.len() >= 256
+                    && (st.timestamps.len() >= 4096
+                        || now.duration_since(st.last_prune) >= duration)
+                {
+                    st.timestamps
+                        .retain(|_, last| now.duration_since(*last) < duration);
+                    st.last_prune = now;
+                }
+                st.timestamps.insert(key, now);
+                Ok(GuardOutcome::Allow)
+            })),
         }
     }
 }

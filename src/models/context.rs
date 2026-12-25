@@ -5,11 +5,13 @@
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 use crate::api::{
     ApiResponse, DeletedRecovery, IrisApi, MediaInput, QueryRow, Reaction, json_as_i32, json_as_i64,
@@ -45,7 +47,7 @@ impl StateMap {
 
 /// Metadata summary of a registered command, available on [`AppContext`] / [`ChatContext`]
 /// for building dynamic `!help` responses or AI introspection.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandInfo {
     pub name: String,
     pub aliases: Vec<String>,
@@ -54,6 +56,92 @@ pub struct CommandInfo {
     pub group: Option<String>,
     pub subcommands: Vec<String>,
     pub hidden: bool,
+}
+
+type WaiterPredicate = Box<dyn Fn(&ChatContext) -> bool + Send + Sync>;
+
+struct WaiterEntry {
+    id: u64,
+    predicate: WaiterPredicate,
+    tx: oneshot::Sender<ChatContext>,
+}
+
+/// Internal registry for consuming interactive waiters (such as [`ChatContext::ask`]).
+///
+/// Matching incoming events are delivered exclusively to the waiting prompt so normal
+/// commands/triggers do not double-reply to the user's answer.
+#[derive(Clone, Default)]
+pub(crate) struct ExclusiveWaiters {
+    entries: Arc<Mutex<Vec<WaiterEntry>>>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for ExclusiveWaiters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = self.entries.lock().unwrap_or_else(|e| e.into_inner()).len();
+        f.debug_struct("ExclusiveWaiters")
+            .field("active_waiters", &len)
+            .finish()
+    }
+}
+
+pub(crate) struct WaiterGuard {
+    id: u64,
+    entries: Arc<Mutex<Vec<WaiterEntry>>>,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|e| e.id != self.id);
+    }
+}
+
+impl ExclusiveWaiters {
+    pub fn register<F>(&self, predicate: F) -> (WaiterGuard, oneshot::Receiver<ChatContext>)
+    where
+        F: Fn(&ChatContext) -> bool + Send + Sync + 'static,
+    {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|e| !e.tx.is_closed());
+            guard.push(WaiterEntry {
+                id,
+                predicate: Box::new(predicate),
+                tx,
+            });
+        }
+        (
+            WaiterGuard {
+                id,
+                entries: self.entries.clone(),
+            },
+            rx,
+        )
+    }
+
+    /// Try to deliver `ctx` to the first matching live waiter. Returns `true` if consumed.
+    pub fn try_deliver(&self, ctx: &ChatContext) -> bool {
+        loop {
+            let entry = {
+                let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                guard.retain(|e| !e.tx.is_closed());
+                let pos = guard.iter().position(|e| (e.predicate)(ctx));
+                pos.map(|idx| guard.remove(idx))
+            };
+            match entry {
+                Some(e) => {
+                    if e.tx.send(ctx.clone()).is_ok() {
+                        return true;
+                    }
+                    // Receiver dropped between check and send; try remaining waiters.
+                }
+                None => return false,
+            }
+        }
+    }
 }
 
 /// Shared application context passed to scheduled/background tasks, `on_ready` hooks,
@@ -66,9 +154,13 @@ pub struct AppContext {
     bot_id: Option<i64>,
     commands: Arc<Vec<CommandInfo>>,
     event_bus: broadcast::Sender<ChatContext>,
+    exclusive_waiters: ExclusiveWaiters,
+    auto_fetch_long_message: bool,
+    allow_self_commands: bool,
 }
 
 impl AppContext {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         api: IrisApi,
         kv: KvStore,
@@ -76,6 +168,9 @@ impl AppContext {
         bot_id: Option<i64>,
         commands: Arc<Vec<CommandInfo>>,
         event_bus: broadcast::Sender<ChatContext>,
+        exclusive_waiters: ExclusiveWaiters,
+        auto_fetch_long_message: bool,
+        allow_self_commands: bool,
     ) -> Self {
         Self {
             api,
@@ -84,7 +179,30 @@ impl AppContext {
             bot_id,
             commands,
             event_bus,
+            exclusive_waiters,
+            auto_fetch_long_message,
+            allow_self_commands,
         }
+    }
+
+    /// Whether automatic CDN fetching of truncated long messages (>= 3900 chars) is enabled.
+    pub fn auto_fetch_long_message(&self) -> bool {
+        self.auto_fetch_long_message
+    }
+
+    /// Whether self-originated messages (`WRITE` / `POST`) are allowed to trigger commands & prompts.
+    pub fn allow_self_commands(&self) -> bool {
+        self.allow_self_commands
+    }
+
+    pub(crate) fn register_exclusive_waiter<F>(
+        &self,
+        predicate: F,
+    ) -> (WaiterGuard, oneshot::Receiver<ChatContext>)
+    where
+        F: Fn(&ChatContext) -> bool + Send + Sync + 'static,
+    {
+        self.exclusive_waiters.register(predicate)
     }
 
     /// Iris HTTP API client.
@@ -412,7 +530,10 @@ impl ChatContext {
     // ── Interactive Collectors (Discord `wait_for` / `serenity::collector` style) ──
 
     /// Wait for the next incoming standard message matching `predicate` within `timeout`.
-    pub async fn wait_for_message<F>(
+    /// Wait for the next incoming event of **any** [`EventKind`] matching `predicate` within `timeout`.
+    ///
+    /// Non-consuming: normal event/command handlers still receive the event.
+    pub async fn wait_for_event<F>(
         &self,
         timeout: Duration,
         mut predicate: F,
@@ -429,7 +550,7 @@ impl ChatContext {
             }
             match tokio::time::timeout(deadline - now, rx.recv()).await {
                 Ok(Ok(next_ctx)) => {
-                    if next_ctx.event == EventKind::Message && predicate(&next_ctx) {
+                    if predicate(&next_ctx) {
                         return Some(next_ctx);
                     }
                 }
@@ -437,6 +558,26 @@ impl ChatContext {
                 Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return None,
             }
         }
+    }
+
+    /// Wait for the next incoming message matching `predicate` within `timeout`.
+    ///
+    /// Matches `EventKind::Message` (and `EventKind::SelfMessage` when `allow_self_commands` is enabled).
+    pub async fn wait_for_message<F>(
+        &self,
+        timeout: Duration,
+        mut predicate: F,
+    ) -> Option<ChatContext>
+    where
+        F: FnMut(&ChatContext) -> bool,
+    {
+        let allow_self = self.app.allow_self_commands();
+        self.wait_for_event(timeout, move |next_ctx| {
+            let is_msg = next_ctx.event == EventKind::Message
+                || (allow_self && next_ctx.event == EventKind::SelfMessage);
+            is_msg && predicate(next_ctx)
+        })
+        .await
     }
 
     /// Wait for the next message in the **same room** matching `predicate` within `timeout`.
@@ -465,35 +606,28 @@ impl ChatContext {
 
     /// Send `prompt` to the room, then wait up to `timeout` for the same sender's next message.
     ///
-    /// Subscribes *before* sending `prompt` so fast replies are never missed.
+    /// Registers an exclusive waiter *before* sending `prompt` so fast replies are never missed,
+    /// and **consumes** the user's reply so normal command/trigger handlers do not double-reply.
     pub async fn ask(
         &self,
         prompt: impl Into<String>,
         timeout: Duration,
     ) -> Result<Option<ChatContext>> {
-        let mut rx = self.app.subscribe_events();
-        self.reply(prompt).await?;
-
         let room_id = self.room.id;
         let sender_id = self.sender.id;
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Ok(None);
-            }
-            match tokio::time::timeout(deadline - now, rx.recv()).await {
-                Ok(Ok(next_ctx)) => {
-                    if next_ctx.event == EventKind::Message
-                        && next_ctx.room.id == room_id
-                        && next_ctx.sender.id == sender_id
-                    {
-                        return Ok(Some(next_ctx));
-                    }
-                }
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return Ok(None),
-            }
+        let allow_self = self.app.allow_self_commands();
+
+        let (_guard, rx) = self.app.register_exclusive_waiter(move |next_ctx| {
+            let is_msg = next_ctx.event == EventKind::Message
+                || (allow_self && next_ctx.event == EventKind::SelfMessage);
+            is_msg && next_ctx.room.id == room_id && next_ctx.sender.id == sender_id
+        });
+
+        self.reply(prompt).await?;
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(reply_ctx)) => Ok(Some(reply_ctx)),
+            Ok(Err(_)) | Err(_) => Ok(None),
         }
     }
 
@@ -502,22 +636,33 @@ impl ChatContext {
     /// Fetch the original message that this message is replying to (`attachment.src_logId`).
     ///
     /// Tries modern Iris `GET /chat/{src_log_id}` first, and automatically falls back
-    /// to `SELECT * FROM chat_logs WHERE id = ?` for older Iris servers.
+    /// to `SELECT * FROM db1.chat_logs WHERE id = ?` only on older Iris servers that do not
+    /// implement the endpoint.
     pub async fn get_source(&self) -> Result<Option<ChatContext>> {
         let Some(src_log_id) = self.message.src_log_id() else {
             return Ok(None);
         };
 
-        if let Ok(Some(frame)) = self.api().get_chat(src_log_id).await {
-            return Ok(Some(
-                ChatContext::from_raw_event(frame, self.app.clone(), true).await?,
-            ));
+        match self.api().get_chat(src_log_id).await {
+            Ok(Some(frame)) => {
+                return Ok(Some(
+                    ChatContext::from_raw_event(
+                        frame,
+                        self.app.clone(),
+                        self.app.auto_fetch_long_message(),
+                    )
+                    .await?,
+                ));
+            }
+            Ok(None) => return Ok(None),
+            Err(err) if !is_endpoint_unsupported(&err) => return Err(err),
+            Err(_) => {}
         }
 
         let rows = self
             .api()
             .query(
-                "SELECT * FROM chat_logs WHERE id = ?",
+                "SELECT * FROM db1.chat_logs WHERE id = ?",
                 vec![json!(src_log_id)],
             )
             .await?;
@@ -529,30 +674,55 @@ impl ChatContext {
 
     /// Fetch the `n`-th previous message in this room (`n >= 1`).
     ///
-    /// Uses Iris v0.36+ `GET /chat/{id}/prev/{n}` with automatic fallback to the
-    /// recursive CTE query from `irispy-client`.
+    /// Uses Iris v0.36+ `GET /chat/{id}/prev/{n}` with automatic fallback to a bounded
+    /// recursive CTE query on older Iris servers.
     pub async fn get_previous_chat(&self, n: u32) -> Result<Option<ChatContext>> {
         if n == 0 {
             return Err(Error::InvalidInput("n must be >= 1".into()));
         }
 
-        if let Ok(Some(frame)) = self.api().get_previous_frame(self.message.id, n).await {
-            return Ok(Some(
-                ChatContext::from_raw_event(frame, self.app.clone(), true).await?,
-            ));
+        match self.api().get_previous_frame(self.message.id, n).await {
+            Ok(Some(frame)) => {
+                return Ok(Some(
+                    ChatContext::from_raw_event(
+                        frame,
+                        self.app.clone(),
+                        self.app.auto_fetch_long_message(),
+                    )
+                    .await?,
+                ));
+            }
+            Ok(None) => return Ok(None),
+            Err(err) if !is_endpoint_unsupported(&err) => return Err(err),
+            Err(_) => {}
         }
 
+        let max_depth = n.min(200);
         const SQL: &str = r#"
             WITH RECURSIVE ChatHistory AS (
-                SELECT * FROM chat_logs WHERE id = ?
+                SELECT *, 0 AS depth FROM db1.chat_logs WHERE id = ? AND chat_id = ?
                 UNION ALL
-                SELECT c.* FROM chat_logs c JOIN ChatHistory h ON c.id = h.prev_id
+                SELECT c.*, h.depth + 1
+                FROM db1.chat_logs c
+                JOIN ChatHistory h ON c.id = h.prev_id AND c.chat_id = h.chat_id
+                WHERE h.depth < ?
+                  AND h.prev_id IS NOT NULL
+                  AND h.prev_id != 0
+                  AND c.id IS NOT NULL
             )
-            SELECT * FROM ChatHistory LIMIT 1 OFFSET ?;
+            SELECT * FROM ChatHistory WHERE depth = ? LIMIT 1;
         "#;
         let rows = self
             .api()
-            .query(SQL, vec![json!(self.message.id), json!(n)])
+            .query(
+                SQL,
+                vec![
+                    json!(self.message.id),
+                    json!(self.room.id),
+                    json!(max_depth),
+                    json!(n),
+                ],
+            )
             .await?;
         let Some(row) = rows.into_iter().next() else {
             return Ok(None);
@@ -562,28 +732,40 @@ impl ChatContext {
 
     /// Fetch the `n`-th next message in this room (`n >= 1`).
     ///
-    /// Uses Iris v0.36+ `GET /chat/{id}/next/{n}` with automatic fallback to the
-    /// recursive CTE query from `irispy-client`.
+    /// Uses Iris v0.36+ `GET /chat/{id}/next/{n}` with automatic fallback to a bounded
+    /// recursive CTE query on older Iris servers.
     pub async fn get_next_chat(&self, n: u32) -> Result<Option<ChatContext>> {
         if n == 0 {
             return Err(Error::InvalidInput("n must be >= 1".into()));
         }
 
-        if let Ok(Some(frame)) = self.api().get_next_frame(self.message.id, n).await {
-            return Ok(Some(
-                ChatContext::from_raw_event(frame, self.app.clone(), true).await?,
-            ));
+        match self.api().get_next_frame(self.message.id, n).await {
+            Ok(Some(frame)) => {
+                return Ok(Some(
+                    ChatContext::from_raw_event(
+                        frame,
+                        self.app.clone(),
+                        self.app.auto_fetch_long_message(),
+                    )
+                    .await?,
+                ));
+            }
+            Ok(None) => return Ok(None),
+            Err(err) if !is_endpoint_unsupported(&err) => return Err(err),
+            Err(_) => {}
         }
 
+        let max_depth = n.min(200);
         const SQL: &str = r#"
             WITH RECURSIVE ChatHistory AS (
-                SELECT *, 0 AS depth FROM chat_logs WHERE id = ?
+                SELECT *, 0 AS depth FROM db1.chat_logs WHERE id = ? AND chat_id = ?
                 UNION ALL
                 SELECT c.*, h.depth + 1
-                FROM chat_logs c
-                JOIN ChatHistory h ON c.prev_id = h.id
-                WHERE h.depth < 100
+                FROM db1.chat_logs c
+                JOIN ChatHistory h ON c.prev_id = h.id AND c.chat_id = h.chat_id
+                WHERE h.depth < ?
                   AND c.prev_id IS NOT NULL
+                  AND c.prev_id != 0
                   AND h.id IS NOT NULL
                   AND c.id IS NOT NULL
             )
@@ -591,7 +773,15 @@ impl ChatContext {
         "#;
         let rows = self
             .api()
-            .query(SQL, vec![json!(self.message.id), json!(n)])
+            .query(
+                SQL,
+                vec![
+                    json!(self.message.id),
+                    json!(self.room.id),
+                    json!(max_depth),
+                    json!(n),
+                ],
+            )
             .await?;
         let Some(row) = rows.into_iter().next() else {
             return Ok(None);
@@ -635,7 +825,8 @@ impl ChatContext {
             raw: Value::Object(map),
             extension: None,
         };
-        ChatContext::from_raw_event(frame, self.app.clone(), true).await
+        ChatContext::from_raw_event(frame, self.app.clone(), self.app.auto_fetch_long_message())
+            .await
     }
 
     async fn lookup_user_name(&self, user_id: i64) -> Option<String> {
@@ -644,13 +835,48 @@ impl ChatContext {
         {
             return Some(name);
         }
-        const SQL: &str = "WITH info AS (SELECT ? AS user_id) SELECT COALESCE(open_chat_member.nickname, friends.name) AS name, COALESCE(open_chat_member.enc, friends.enc) AS enc FROM info LEFT JOIN db2.open_chat_member ON open_chat_member.user_id = info.user_id LEFT JOIN db2.friends ON friends.id = info.user_id;";
+
+        // Try OpenChat member scoped to this room first (works on KakaoTalk 26.10+ where db2.friends is absent).
+        if let Ok(rows) = self
+            .api()
+            .query(
+                "SELECT T2.nickname, T2.enc \
+                 FROM db1.chat_rooms AS T1 \
+                 INNER JOIN db2.open_chat_member AS T2 ON T1.link_id = T2.link_id \
+                 WHERE T2.user_id = ? AND T1.id = ? LIMIT 1",
+                vec![json!(user_id), json!(self.room.id)],
+            )
+            .await
+            && let Some(name) = rows
+                .first()
+                .and_then(|r| r.get("nickname"))
+                .and_then(|v| v.clone())
+                .filter(|s| !s.is_empty())
+        {
+            return Some(name);
+        }
+
+        // Legacy fallback for older KakaoTalk DBs that still have db2.friends.
         self.api()
-            .query(SQL, vec![json!(user_id)])
+            .query(
+                "SELECT name, enc FROM db2.friends WHERE id = ? LIMIT 1",
+                vec![json!(user_id)],
+            )
             .await
             .ok()
             .and_then(|rows| rows.first()?.get("name")?.clone())
+            .filter(|s| !s.is_empty())
     }
+}
+
+fn is_endpoint_unsupported(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Api {
+            status: 404 | 405 | 501,
+            ..
+        }
+    )
 }
 
 /// Context passed to `bot.on_error(...)` handlers when any event/command handler returns an `Err`.

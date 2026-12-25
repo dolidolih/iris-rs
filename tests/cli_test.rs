@@ -224,5 +224,78 @@ async fn test_cli_adhoc_commands_against_mock_server() -> Result<()> {
     assert!(mod_dir.join("tests/bot_test.rs").exists());
     assert!(mod_dir.join("iris.db").exists());
 
+    // 9. iris-rs init --iris-rs-version pins crates.io version cleanly
+    let ver_dir = tmp.path().join("ver-bot");
+    let ver_out = Command::new(bin_path())
+        .args([
+            "init",
+            &ver_dir.to_string_lossy(),
+            "--template",
+            "minimal",
+            "--iris-rs-version",
+            "0.1",
+        ])
+        .output()
+        .await?;
+    assert!(ver_out.status.success());
+    let ver_toml = std::fs::read_to_string(ver_dir.join("Cargo.toml"))?;
+    assert!(ver_toml.contains(r#"version = "0.1""#));
+
+    // 10. iris-rs service create rejects path traversal & newline injection
+    let bad_svc = Command::new(bin_path())
+        .args([
+            "service",
+            "create",
+            "--dry-run",
+            "--endpoint",
+            "127.0.0.1:3000",
+            "--name",
+            "../evil",
+        ])
+        .output()
+        .await?;
+    assert!(!bad_svc.status.success());
+
+    // 11. iris-rs listen answers WebSocket Ping with Pong and runs --exec non-blocking
+    let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while server.ws_subscribers() > 0 && tokio::time::Instant::now() < settle_deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let marker = tmp.path().join("exec_out.txt");
+    let exec_cmd = format!("echo \"$IRIS_ROOM_ID:$IRIS_MSG\" > {:?}", marker);
+    let child = Command::new(bin_path())
+        .args([
+            "--url",
+            &url,
+            "--format",
+            "jsonl",
+            "listen",
+            "--count",
+            "1",
+            "--no-reconnect",
+            "--exec",
+            &exec_cmd,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while server.ws_subscribers() == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.send_ws_ping(b"cli-ping");
+    let pong_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while server.ws_pongs_received() == 0 && tokio::time::Instant::now() < pong_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(server.ws_pongs_received() >= 1);
+
+    server.broadcast_event(&TestMessage::new("exec-hook-msg").into_raw_event(889));
+    let out = child.wait_with_output().await?;
+    assert!(out.status.success());
+    let marker_text = std::fs::read_to_string(&marker)?;
+    assert_eq!(marker_text.trim(), "2001:exec-hook-msg");
+
     Ok(())
 }

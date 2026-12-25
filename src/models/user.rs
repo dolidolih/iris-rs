@@ -110,95 +110,119 @@ impl User {
             .or_else(|| self.resolved_name.get().and_then(|opt| opt.as_deref()))
     }
 
-    /// Resolve the user's display name (cached).
+    /// Resolve the user's display name (cached only on non-transient lookups).
     ///
-    /// Uses the immediate event name if present; otherwise queries Iris DB
-    /// (matching `User.name` in `irispy-client`, with fallback to `/user/name/{id}`).
+    /// Uses the immediate event name if present; otherwise prefers Iris v0.36+ `/user/name/{id}`
+    /// and falls back to room-scoped SQL queries on older Iris servers.
     pub async fn name(&self) -> Option<&str> {
         if let Some(ref name) = self.initial_name {
             return Some(name.as_str());
         }
         self.resolved_name
-            .get_or_init(|| async {
-                // Prefer Iris v0.36+ /user/name/{id} (supports KakaoTalk 26.10+ SQLCipher crypto_user_database).
-                if let Ok(Some(name)) = self.api.get_user_name(self.id).await
-                    && !name.is_empty() {
-                        return Some(name);
-                    }
+            .get_or_try_init(|| async {
+                let mut any_succeeded = false;
 
-                // Fallback to legacy irispy-client SQL queries for older Iris servers.
-                if self.bot_id == Some(self.id) {
-                    let rows = self
-                        .api
+                // Prefer Iris v0.36+ /user/name/{id} (supports KakaoTalk 26.10+ SQLCipher crypto_user_database).
+                match self.api.get_user_name(self.id).await {
+                    Ok(Some(name)) if !name.is_empty() => return Ok(Some(name)),
+                    Ok(_) => any_succeeded = true,
+                    Err(_) => {}
+                }
+
+                // Fallback to legacy SQL queries (scoped to this room for OpenChat members).
+                let sql_res = if self.bot_id == Some(self.id) {
+                    self.api
                         .query(
-                            "SELECT T2.nickname FROM chat_rooms AS T1 JOIN db2.open_profile AS T2 ON T1.link_id = T2.link_id WHERE T1.id = ?",
+                            "SELECT T2.nickname FROM db1.chat_rooms AS T1 \
+                             JOIN db2.open_profile AS T2 ON T1.link_id = T2.link_id \
+                             WHERE T1.id = ? LIMIT 1",
                             vec![json!(self.chat_id)],
                         )
                         .await
-                        .ok();
-                    rows.and_then(|r| r.first()?.get("nickname")?.clone())
+                        .map(|r| r.first().and_then(|row| row.get("nickname")?.clone()))
                 } else if self.id < OPENCHAT_USER_ID_THRESHOLD {
-                    let rows = self
-                        .api
+                    self.api
                         .query(
-                            "SELECT name, enc FROM db2.friends WHERE id = ?",
+                            "SELECT name, enc FROM db2.friends WHERE id = ? LIMIT 1",
                             vec![json!(self.id)],
                         )
                         .await
-                        .ok();
-                    rows.and_then(|r| r.first()?.get("name")?.clone())
+                        .map(|r| r.first().and_then(|row| row.get("name")?.clone()))
                 } else {
-                    let rows = self
-                        .api
+                    self.api
                         .query(
-                            "SELECT nickname, enc FROM db2.open_chat_member WHERE user_id = ?",
-                            vec![json!(self.id)],
+                            "SELECT T2.nickname, T2.enc \
+                             FROM db1.chat_rooms AS T1 \
+                             INNER JOIN db2.open_chat_member AS T2 ON T1.link_id = T2.link_id \
+                             WHERE T2.user_id = ? AND T1.id = ? LIMIT 1",
+                            vec![json!(self.id), json!(self.chat_id)],
                         )
                         .await
-                        .ok();
-                    rows.and_then(|r| r.first()?.get("nickname")?.clone())
+                        .map(|r| r.first().and_then(|row| row.get("nickname")?.clone()))
+                };
+
+                match sql_res {
+                    Ok(Some(name)) if !name.is_empty() => Ok(Some(name)),
+                    Ok(_) => Ok(None),
+                    Err(_) if any_succeeded => Ok(None),
+                    // Transient network failure on every backend: do NOT poison OnceCell.
+                    Err(_) => Err(()),
                 }
             })
             .await
-            .as_deref()
+            .ok()
+            .and_then(|opt| opt.as_deref())
     }
 
     /// Resolve the user's OpenChat role (`HOST`, `MANAGER`, `NORMAL`, `BOT`, `REAL_PROFILE`).
     ///
-    /// Mirrors `User.type` in `irispy-client`.
+    /// Scoped to `self.chat_id`'s OpenChat `link_id` so a user's role in one OpenChat room
+    /// never leaks into another room. Transient transport errors are not permanently cached.
     pub async fn member_type(&self) -> MemberType {
-        *self
+        match self
             .member_type
-            .get_or_init(|| async {
+            .get_or_try_init(|| async {
                 let rows = if self.bot_id == Some(self.id) {
                     self.api
                         .query(
-                            "SELECT T2.link_member_type FROM chat_rooms AS T1 INNER JOIN db2.open_profile AS T2 ON T1.link_id = T2.link_id WHERE T1.id = ?",
+                            "SELECT T2.link_member_type \
+                             FROM db1.chat_rooms AS T1 \
+                             INNER JOIN db2.open_profile AS T2 ON T1.link_id = T2.link_id \
+                             WHERE T1.id = ? LIMIT 1",
                             vec![json!(self.chat_id)],
                         )
                         .await
-                        .ok()
                 } else {
                     self.api
                         .query(
-                            "SELECT link_member_type FROM db2.open_chat_member WHERE user_id = ?",
-                            vec![json!(self.id)],
+                            "SELECT T2.link_member_type \
+                             FROM db1.chat_rooms AS T1 \
+                             INNER JOIN db2.open_chat_member AS T2 ON T1.link_id = T2.link_id \
+                             WHERE T2.user_id = ? AND T1.id = ? LIMIT 1",
+                            vec![json!(self.id), json!(self.chat_id)],
                         )
                         .await
-                        .ok()
                 };
 
-                rows.and_then(|r| {
-                    r.first()?
-                        .get("link_member_type")?
-                        .as_deref()?
-                        .parse::<i32>()
-                        .ok()
-                })
-                .map(MemberType::from_link_member_type)
-                .unwrap_or(MemberType::RealProfile)
+                match rows {
+                    Ok(r) => {
+                        let mt = r
+                            .first()
+                            .and_then(|row| {
+                                row.get("link_member_type")?.as_deref()?.parse::<i32>().ok()
+                            })
+                            .map(MemberType::from_link_member_type)
+                            .unwrap_or(MemberType::RealProfile);
+                        Ok(mt)
+                    }
+                    Err(_) => Err(()),
+                }
             })
             .await
+        {
+            Ok(mt) => *mt,
+            Err(()) => MemberType::RealProfile,
+        }
     }
 
     /// Access the user's [`Avatar`] helper.
@@ -228,52 +252,82 @@ impl Avatar {
         }
     }
 
-    /// Lazy-cached original profile image URL.
+    /// Lazy-cached original profile image URL (transient network errors are not permanently cached).
     pub async fn url(&self) -> Option<&str> {
         self.url_cache
-            .get_or_init(|| async {
-                // Prefer Iris v0.36+ /user/{id} (supports KakaoTalk 26.10+ encrypted user DB).
-                if let Ok(Some(profile)) = self.api.get_user(self.user_id).await
-                    && let Some(url) = profile.profile_image_url.filter(|s| !s.is_empty()) {
-                        return Some(url);
-                    }
+            .get_or_try_init(|| async {
+                let mut any_succeeded = false;
 
-                // Fallback to legacy irispy-client SQL queries.
-                if self.user_id < OPENCHAT_USER_ID_THRESHOLD {
-                    let rows = self
-                        .api
+                // Prefer Iris v0.36+ /user/{id} (supports KakaoTalk 26.10+ encrypted user DB).
+                match self.api.get_user(self.user_id).await {
+                    Ok(Some(profile)) => {
+                        any_succeeded = true;
+                        if let Some(url) = profile.profile_image_url.filter(|s| !s.is_empty()) {
+                            return Ok(Some(url));
+                        }
+                    }
+                    Ok(None) => any_succeeded = true,
+                    Err(_) => {}
+                }
+
+                // Fallback to room-scoped SQL queries.
+                let sql_res = if self.user_id < OPENCHAT_USER_ID_THRESHOLD {
+                    self.api
                         .query(
-                            "SELECT T2.o_profile_image_url FROM chat_rooms AS T1 JOIN db2.open_profile AS T2 ON T1.link_id = T2.link_id WHERE T1.id = ?",
+                            "SELECT T2.o_profile_image_url \
+                             FROM db1.chat_rooms AS T1 \
+                             JOIN db2.open_profile AS T2 ON T1.link_id = T2.link_id \
+                             WHERE T1.id = ? LIMIT 1",
                             vec![json!(self.chat_id)],
                         )
                         .await
-                        .ok();
-                    rows.and_then(|r| r.first()?.get("o_profile_image_url")?.clone())
+                        .map(|r| {
+                            r.first()
+                                .and_then(|row| row.get("o_profile_image_url")?.clone())
+                        })
                 } else {
-                    let rows = self
-                        .api
+                    self.api
                         .query(
-                            "SELECT original_profile_image_url, enc FROM db2.open_chat_member WHERE user_id = ?",
-                            vec![json!(self.user_id)],
+                            "SELECT T2.original_profile_image_url, T2.enc \
+                             FROM db1.chat_rooms AS T1 \
+                             INNER JOIN db2.open_chat_member AS T2 ON T1.link_id = T2.link_id \
+                             WHERE T2.user_id = ? AND T1.id = ? LIMIT 1",
+                            vec![json!(self.user_id), json!(self.chat_id)],
                         )
                         .await
-                        .ok();
-                    rows.and_then(|r| r.first()?.get("original_profile_image_url")?.clone())
+                        .map(|r| {
+                            r.first()
+                                .and_then(|row| row.get("original_profile_image_url")?.clone())
+                        })
+                };
+
+                match sql_res {
+                    Ok(Some(u)) if !u.is_empty() => Ok(Some(u)),
+                    Ok(_) => Ok(None),
+                    Err(_) if any_succeeded => Ok(None),
+                    Err(_) => Err(()),
                 }
             })
             .await
-            .as_deref()
+            .ok()
+            .and_then(|opt| opt.as_deref())
     }
 
     /// Lazy-cached raw avatar image bytes downloaded from [`Avatar::url`].
+    ///
+    /// Transient download failures are not permanently cached.
     pub async fn bytes(&self) -> Option<&Bytes> {
+        let url = self.url().await?.to_owned();
         self.bytes_cache
-            .get_or_init(|| async {
-                let url = self.url().await?;
-                self.api.fetch_bytes(url).await.ok()
+            .get_or_try_init(|| async move {
+                match self.api.fetch_bytes(&url).await {
+                    Ok(b) => Ok(Some(b)),
+                    Err(_) => Err(()),
+                }
             })
             .await
-            .as_ref()
+            .ok()
+            .and_then(|opt| opt.as_ref())
     }
 
     /// Decode avatar bytes into `image::DynamicImage` (requires the `image` Cargo feature).

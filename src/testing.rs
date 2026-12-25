@@ -256,12 +256,20 @@ impl TestMessage {
     }
 }
 
+#[derive(Clone)]
+enum MockWsCmd {
+    Text(String),
+    Ping(Vec<u8>),
+}
+
 #[derive(Default)]
 struct MockState {
     config: IrisConfig,
     replies: Vec<RecordedReply>,
     rooms: HashMap<i64, MockRoom>,
     users: HashMap<i64, MockUser>,
+    /// Optional room-scoped OpenChat `link_member_type` overrides keyed by `(room_id, user_id)`.
+    room_member_types: HashMap<(i64, i64), i32>,
     /// Ordered chat logs stored in mock DB (oldest -> newest).
     chat_logs: Vec<RawIrisEvent>,
     reactions: HashMap<i64, Vec<Reaction>>,
@@ -269,7 +277,15 @@ struct MockState {
     deleted_map: HashMap<i64, (String, i64)>,
     /// Optional custom SQL responder invoked before built-in mock SQL tables.
     custom_query_rows: HashMap<String, Vec<QueryRow>>,
+    /// If true, `/reply` responds with HTTP 200 `{success: false, message: ...}`.
+    fail_replies_with: Option<String>,
+    /// If true, bulk `POST /query {queries: [...]}` returns HTTP 400 `"missing query"` (simulates legacy Iris).
+    legacy_query_mode: bool,
+    /// Number of upcoming GET requests to fail with HTTP 503 before succeeding (for retry tests).
+    fail_next_gets_503: u32,
     ws_subscribers: u32,
+    pongs_received: u32,
+    query_count: u32,
 }
 
 /// Real local loopback mock Iris HTTP + WebSocket server (`127.0.0.1:<ephemeral>`).
@@ -277,7 +293,7 @@ struct MockState {
 pub struct MockIrisServer {
     endpoint: IrisEndpoint,
     state: Arc<Mutex<MockState>>,
-    ws_tx: broadcast::Sender<String>,
+    ws_tx: broadcast::Sender<MockWsCmd>,
     next_id: Arc<AtomicI64>,
     task: Arc<tokio::task::JoinHandle<()>>,
 }
@@ -376,6 +392,41 @@ impl MockIrisServer {
         self.state.lock().unwrap().users.insert(user.id, user);
     }
 
+    /// Seed a room-scoped OpenChat `link_member_type` (`1=HOST`, `2=NORMAL`, `4=MANAGER`, `8=BOT`)
+    /// for a specific `(room_id, user_id)` pair.
+    pub fn seed_room_member_type(&self, room_id: i64, user_id: i64, link_member_type: i32) {
+        self.state
+            .lock()
+            .unwrap()
+            .room_member_types
+            .insert((room_id, user_id), link_member_type);
+    }
+
+    /// Force `/reply` to return HTTP 200 `{success: false, message}` (or pass `None` to restore).
+    pub fn set_fail_replies(&self, message: Option<String>) {
+        self.state.lock().unwrap().fail_replies_with = message;
+    }
+
+    /// Simulate an older Iris server that rejects bulk `/query` with HTTP 400 `"missing query"`.
+    pub fn set_legacy_query_mode(&self, enabled: bool) {
+        self.state.lock().unwrap().legacy_query_mode = enabled;
+    }
+
+    /// Fail the next `count` HTTP GET requests with HTTP 503 (for testing retry logic).
+    pub fn fail_next_gets(&self, count: u32) {
+        self.state.lock().unwrap().fail_next_gets_503 = count;
+    }
+
+    /// Total number of `POST /query` calls received by the mock server.
+    pub fn query_count(&self) -> u32 {
+        self.state.lock().unwrap().query_count
+    }
+
+    /// Reset the recorded `POST /query` counter.
+    pub fn reset_query_count(&self) {
+        self.state.lock().unwrap().query_count = 0;
+    }
+
     /// Append a chat event into the mock `chat_logs` store.
     pub fn seed_chat(&self, event: RawIrisEvent) {
         self.state.lock().unwrap().chat_logs.push(event);
@@ -411,7 +462,19 @@ impl MockIrisServer {
     /// Push a [`RawIrisEvent`] to all live `/ws` WebSocket subscribers.
     pub fn broadcast_event(&self, event: &RawIrisEvent) -> usize {
         let payload = serde_json::to_string(event).expect("RawIrisEvent serializes");
-        self.ws_tx.send(payload).unwrap_or(0)
+        self.ws_tx.send(MockWsCmd::Text(payload)).unwrap_or(0)
+    }
+
+    /// Send a WebSocket Ping frame to all connected `/ws` subscribers.
+    pub fn send_ws_ping(&self, payload: impl Into<Vec<u8>>) -> usize {
+        self.ws_tx
+            .send(MockWsCmd::Ping(payload.into()))
+            .unwrap_or(0)
+    }
+
+    /// Number of WebSocket Pong frames received from connected clients.
+    pub fn ws_pongs_received(&self) -> u32 {
+        self.state.lock().unwrap().pongs_received
     }
 
     /// Snapshot all recorded `/reply` calls.
@@ -602,7 +665,7 @@ impl AsyncWrite for PrefixedStream {
 async fn handle_connection(
     mut stream: TcpStream,
     state: Arc<Mutex<MockState>>,
-    ws_tx: broadcast::Sender<String>,
+    ws_tx: broadcast::Sender<MockWsCmd>,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
@@ -656,8 +719,13 @@ async fn handle_connection(
                 tokio::select! {
                     recv = rx.recv() => {
                         match recv {
-                            Ok(msg) => {
+                            Ok(MockWsCmd::Text(msg)) => {
                                 if write.send(WsMessage::Text(msg.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(MockWsCmd::Ping(data)) => {
+                                if write.send(WsMessage::Ping(data.into())).await.is_err() {
                                     break;
                                 }
                             }
@@ -671,6 +739,9 @@ async fn handle_connection(
                                 if write.send(WsMessage::Pong(p)).await.is_err() {
                                     break;
                                 }
+                            }
+                            Some(Ok(WsMessage::Pong(_))) => {
+                                state.lock().unwrap().pongs_received += 1;
                             }
                             Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
                             Some(Ok(_)) => {}
@@ -707,6 +778,7 @@ async fn handle_connection(
         400 => "Bad Request",
         404 => "Not Found",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "OK",
     };
     let head = format!(
@@ -739,8 +811,25 @@ fn route_http(
     let params = parse_query_params(query_str);
     let json_body: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
 
+    if method == "GET" {
+        let mut st = state.lock().unwrap();
+        if st.fail_next_gets_503 > 0 {
+            st.fail_next_gets_503 -= 1;
+            return (
+                503,
+                json!({"success": false, "message": "temporary unavailable"}).to_string(),
+            );
+        }
+    }
+
     match (method, path) {
         ("POST", "/reply") => {
+            if let Some(err_msg) = state.lock().unwrap().fail_replies_with.clone() {
+                return (
+                    200,
+                    json!({"success": false, "message": err_msg}).to_string(),
+                );
+            }
             let room_id = json_body
                 .get("room")
                 .and_then(|v| {
@@ -858,8 +947,12 @@ fn route_http(
         }
 
         ("POST", "/query") => {
-            let st = state.lock().unwrap();
+            let mut st = state.lock().unwrap();
+            st.query_count += 1;
             if let Some(queries) = json_body.get("queries").and_then(Value::as_array) {
+                if st.legacy_query_mode {
+                    return (400, json!({"error": "missing query"}).to_string());
+                }
                 let mut results = Vec::new();
                 for q in queries {
                     let sql = q["query"].as_str().unwrap_or("");
@@ -873,6 +966,11 @@ fn route_http(
                 let rows = eval_mock_sql(&st, sql, &bind);
                 (200, json!({"data": rows}).to_string())
             }
+        }
+
+        ("GET", p) if p.starts_with("/blob/") => {
+            let size = p["/blob/".len()..].parse::<usize>().unwrap_or(0);
+            (200, "x".repeat(size))
         }
 
         ("GET", "/rooms") => {
@@ -1231,8 +1329,12 @@ fn eval_mock_sql(st: &MockState, sql: &str, bind: &[Value]) -> Vec<QueryRow> {
         v.as_i64()
             .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
     });
+    let second_id = bind.get(1).and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+    });
 
-    if lower.contains("from chat_rooms")
+    if (lower.contains("from chat_rooms") || lower.contains("from db1.chat_rooms"))
         && lower.contains("select type")
         && let Some(room) = first_id.and_then(|id| st.rooms.get(&id))
     {
@@ -1242,12 +1344,16 @@ fn eval_mock_sql(st: &MockState, sql: &str, bind: &[Value]) -> Vec<QueryRow> {
     }
 
     if lower.contains("link_member_type")
-        && let Some(user) = first_id.and_then(|id| st.users.get(&id))
-        && let Some(mt) = user.link_member_type
+        && let Some(uid) = first_id
     {
-        let mut row = QueryRow::new();
-        row.insert("link_member_type".into(), Some(mt.to_string()));
-        return vec![row];
+        let mt = second_id
+            .and_then(|rid| st.room_member_types.get(&(rid, uid)).copied())
+            .or_else(|| st.users.get(&uid).and_then(|u| u.link_member_type));
+        if let Some(mt) = mt {
+            let mut row = QueryRow::new();
+            row.insert("link_member_type".into(), Some(mt.to_string()));
+            return vec![row];
+        }
     }
 
     if lower.contains("profile_image_url")

@@ -13,15 +13,18 @@ pub mod service;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use regex::Regex;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-use crate::api::{IrisApi, MediaInput, RoomMessagesQuery, SearchRequest};
+use crate::api::{IrisApi, MediaInput, RoomMessagesQuery, SearchRequest, json_as_i32};
 use crate::endpoint::IrisEndpoint;
 use crate::error::{Error, Result};
 use crate::kv::KvStore;
@@ -260,8 +263,13 @@ pub struct ListenArgs {
     pub count: Option<usize>,
 
     /// Execute a shell command (`sh -c`) for every matching event with IRIS_* env vars set.
+    /// Runs asynchronously without blocking WebSocket Ping/Pong reception.
     #[arg(long)]
     pub exec: Option<String>,
+
+    /// Maximum concurrent `--exec` hook processes (default: 8). Set to 1 for sequential hooks.
+    #[arg(long, default_value_t = 8)]
+    pub exec_concurrency: usize,
 
     /// Do not reconnect if the WebSocket closes.
     #[arg(long)]
@@ -458,6 +466,9 @@ pub struct InitArgs {
     /// Local path to `iris-rs` crate (uses GitHub dependency if omitted).
     #[arg(long)]
     pub iris_rs_path: Option<PathBuf>,
+    /// Pin a crates.io version for `iris-rs` instead of the GitHub repository (e.g. `0.1`).
+    #[arg(long)]
+    pub iris_rs_version: Option<String>,
     /// Overwrite existing files.
     #[arg(long)]
     pub force: bool,
@@ -541,6 +552,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 iris_url: args.iris_url,
                 template,
                 iris_rs_path: args.iris_rs_path,
+                iris_rs_version: args.iris_rs_version,
                 force: args.force,
             })?;
 
@@ -1015,6 +1027,14 @@ fn media_input_from_arg(arg: String) -> MediaInput {
     }
 }
 
+fn raw_field_str(raw: &Value, key: &str) -> String {
+    match raw.get(key) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
 async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bool) -> Result<()> {
     let endpoint = IrisEndpoint::parse(url)?;
     let matcher = match &args.pattern {
@@ -1022,9 +1042,11 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
         None => None,
     };
 
+    let exec_sem = Arc::new(Semaphore::new(args.exec_concurrency.max(1)));
+    let mut exec_tasks: JoinSet<()> = JoinSet::new();
     let mut seen: usize = 0;
 
-    loop {
+    'outer: loop {
         if !quiet && matches!(fmt, OutputFormat::Text) {
             eprintln!("Connecting to {} ...", endpoint.ws_url());
         }
@@ -1035,32 +1057,51 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
                 if !quiet && matches!(fmt, OutputFormat::Text) {
                     eprintln!("Connected. Streaming events (Ctrl-C to exit)...");
                 }
-                let (_write, mut read) = ws.split();
+                let (mut write, mut read) = ws.split();
                 loop {
+                    while exec_tasks.try_join_next().is_some() {}
+
                     let msg = tokio::select! {
-                        _ = tokio::signal::ctrl_c() => return Ok(()),
+                        _ = tokio::signal::ctrl_c() => {
+                            let _ = write.send(WsMessage::Close(None)).await;
+                            break 'outer;
+                        }
                         m = read.next() => m,
                     };
 
-                    let Some(frame) = msg else {
-                        break;
+                    let text = match msg {
+                        Some(Ok(WsMessage::Text(text))) => text,
+                        Some(Ok(WsMessage::Ping(payload))) => {
+                            if let Err(err) = write.send(WsMessage::Pong(payload)).await {
+                                if !quiet {
+                                    eprintln!("WebSocket pong failed: {err}");
+                                }
+                                break;
+                            }
+                            continue;
+                        }
+                        Some(Ok(WsMessage::Pong(_)))
+                        | Some(Ok(WsMessage::Binary(_)))
+                        | Some(Ok(WsMessage::Frame(_))) => continue,
+                        Some(Ok(WsMessage::Close(_))) | None => break,
+                        Some(Err(err)) => {
+                            if !quiet {
+                                eprintln!("WebSocket receive error: {err}");
+                            }
+                            break;
+                        }
                     };
-                    let Ok(WsMessage::Text(text)) = frame else {
-                        continue;
-                    };
+
                     let Ok(ev) = serde_json::from_str::<RawIrisEvent>(&text) else {
                         continue;
                     };
 
-                    let room_id = ev.raw["chat_id"].as_str().unwrap_or("");
+                    let room_id = raw_field_str(&ev.raw, "chat_id");
                     let room_name = ev.room.as_deref().unwrap_or("");
-                    let sender_id = ev.raw["user_id"].as_str().unwrap_or("");
+                    let sender_id = raw_field_str(&ev.raw, "user_id");
                     let sender_name = ev.sender.as_deref().unwrap_or("Unknown");
-                    let msg_id = ev.raw["id"].as_str().unwrap_or("");
-                    let msg_type_code = ev.raw["type"]
-                        .as_str()
-                        .and_then(|s| s.parse::<i32>().ok())
-                        .unwrap_or(0);
+                    let msg_id = raw_field_str(&ev.raw, "id");
+                    let msg_type_code = ev.raw.get("type").and_then(json_as_i32).unwrap_or(0);
                     let v_json: Value = ev.raw["v"]
                         .as_str()
                         .and_then(|s| serde_json::from_str(s).ok())
@@ -1073,7 +1114,7 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
                         .unwrap_or_else(|| MessageType::classify(msg_type_code, origin));
 
                     if let Some(ref rf) = args.room
-                        && room_id != rf
+                        && room_id != *rf
                         && !room_name.contains(rf.as_str())
                     {
                         continue;
@@ -1114,33 +1155,51 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
 
                     if let Some(ref exec_cmd) = args.exec {
                         let event_json = serde_json::to_string(&ev)?;
-                        let status = tokio::process::Command::new("sh")
-                            .arg("-c")
-                            .arg(exec_cmd)
-                            .env("IRIS_URL", url)
-                            .env("IRIS_ROOM_ID", room_id)
-                            .env("IRIS_ROOM_NAME", room_name)
-                            .env("IRIS_SENDER_ID", sender_id)
-                            .env("IRIS_SENDER_NAME", sender_name)
-                            .env("IRIS_MSG", &ev.msg)
-                            .env("IRIS_MSG_ID", msg_id)
-                            .env("IRIS_ORIGIN", origin)
-                            .env("IRIS_TYPE", type_name)
-                            .env("IRIS_EVENT_JSON", event_json)
-                            .stdout(Stdio::inherit())
-                            .stderr(Stdio::inherit())
-                            .status()
-                            .await;
-                        if let Err(err) = status {
-                            eprintln!("--exec failed: {err}");
-                        }
+                        let exec_cmd = exec_cmd.clone();
+                        let url_owned = url.to_owned();
+                        let room_id_owned = room_id.clone();
+                        let room_name_owned = room_name.to_owned();
+                        let sender_id_owned = sender_id.clone();
+                        let sender_name_owned = sender_name.to_owned();
+                        let msg_owned = ev.msg.clone();
+                        let msg_id_owned = msg_id.clone();
+                        let origin_owned = origin.to_owned();
+                        let type_name_owned = type_name.to_owned();
+                        let sem = exec_sem.clone();
+
+                        exec_tasks.spawn(async move {
+                            let Ok(_permit) = sem.acquire_owned().await else {
+                                return;
+                            };
+                            let status = tokio::process::Command::new("sh")
+                                .arg("-c")
+                                .arg(&exec_cmd)
+                                .env("IRIS_URL", url_owned)
+                                .env("IRIS_ROOM_ID", room_id_owned)
+                                .env("IRIS_ROOM_NAME", room_name_owned)
+                                .env("IRIS_SENDER_ID", sender_id_owned)
+                                .env("IRIS_SENDER_NAME", sender_name_owned)
+                                .env("IRIS_MSG", msg_owned)
+                                .env("IRIS_MSG_ID", msg_id_owned)
+                                .env("IRIS_ORIGIN", origin_owned)
+                                .env("IRIS_TYPE", type_name_owned)
+                                .env("IRIS_EVENT_JSON", event_json)
+                                .stdout(Stdio::inherit())
+                                .stderr(Stdio::inherit())
+                                .status()
+                                .await;
+                            if let Err(err) = status {
+                                eprintln!("--exec failed: {err}");
+                            }
+                        });
                     }
 
                     seen += 1;
                     if let Some(limit) = args.count
                         && seen >= limit
                     {
-                        return Ok(());
+                        let _ = write.send(WsMessage::Close(None)).await;
+                        break 'outer;
                     }
                 }
             }
@@ -1155,13 +1214,17 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
         }
 
         if args.no_reconnect {
-            return Ok(());
+            break;
         }
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = tokio::signal::ctrl_c() => break,
             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
         }
     }
+
+    // Drain any in-flight `--exec` hooks cleanly before exiting.
+    while exec_tasks.join_next().await.is_some() {}
+    Ok(())
 }
 
 async fn handle_rooms(url: &str, args: RoomsArgs, fmt: OutputFormat) -> Result<()> {
@@ -1261,7 +1324,7 @@ async fn handle_history(url: &str, args: HistoryArgs, fmt: OutputFormat) -> Resu
     match fmt {
         OutputFormat::Text => {
             for item in &page.items {
-                let id = item.raw["id"].as_str().unwrap_or("");
+                let id = raw_field_str(&item.raw, "id");
                 let sender = item.sender.as_deref().unwrap_or("Unknown");
                 println!("[{id}] {sender}: {}", item.msg);
             }
@@ -1344,7 +1407,7 @@ async fn handle_msg(url: &str, args: MsgArgs, fmt: OutputFormat) -> Result<()> {
             Some(ev) => {
                 println!(
                     "[{}] [{}] {}: {}",
-                    ev.raw["id"].as_str().unwrap_or(""),
+                    raw_field_str(&ev.raw, "id"),
                     ev.room.as_deref().unwrap_or(""),
                     ev.sender.as_deref().unwrap_or("Unknown"),
                     ev.msg

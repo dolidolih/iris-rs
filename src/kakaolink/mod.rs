@@ -24,9 +24,16 @@ use crate::kv::KvStore;
 
 pub use error::KakaoLinkError;
 
-const KAKAOTALK_VERSION: &str = "25.2.1";
-const ANDROID_SDK_VER: u32 = 33;
-const ANDROID_WEBVIEW_UA: &str = "Mozilla/5.0 (Linux; Android 13; SM-G998B Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/114.0.5735.60 Mobile Safari/537.36";
+const DEFAULT_KAKAOTALK_VERSION: &str = "26.10.1";
+const ANDROID_SDK_VER: u32 = 34;
+const ANDROID_WEBVIEW_UA: &str = "Mozilla/5.0 (Linux; Android 14; SM-S918B Build/UP1A.231005.007; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/126.0.6478.122 Mobile Safari/537.36";
+
+fn default_kakaotalk_version() -> String {
+    std::env::var("IRIS_KAKAOTALK_VERSION")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_KAKAOTALK_VERSION.to_owned())
+}
 
 /// Where to search for the target receiver name in KakaoLink picker results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -117,10 +124,11 @@ struct SessionState {
 }
 
 impl SessionState {
-    fn fresh() -> std::result::Result<Self, KakaoLinkError> {
+    fn fresh(kakaotalk_version: &str) -> std::result::Result<Self, KakaoLinkError> {
         let jar = Arc::new(Jar::default());
         let client = Client::builder()
             .cookie_provider(jar)
+            .default_headers(web_headers(kakaotalk_version)?)
             .timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self { client })
@@ -133,6 +141,7 @@ pub struct KakaoLink {
     iris_api: IrisApi,
     default_app_key: Option<String>,
     default_origin: Option<String>,
+    kakaotalk_version: String,
     session: Arc<Mutex<SessionState>>,
 }
 
@@ -142,6 +151,7 @@ impl std::fmt::Debug for KakaoLink {
             .field("iris_url", &self.iris_api.endpoint().authority())
             .field("has_default_app_key", &self.default_app_key.is_some())
             .field("default_origin", &self.default_origin)
+            .field("kakaotalk_version", &self.kakaotalk_version)
             .finish()
     }
 }
@@ -154,13 +164,24 @@ impl KakaoLink {
         default_origin: Option<String>,
     ) -> Result<Self> {
         let endpoint = IrisEndpoint::parse(iris_url)?;
-        let session = SessionState::fresh()?;
+        let kakaotalk_version = default_kakaotalk_version();
+        let session = SessionState::fresh(&kakaotalk_version)?;
         Ok(Self {
             iris_api: IrisApi::new(endpoint),
             default_app_key,
             default_origin,
+            kakaotalk_version,
             session: Arc::new(Mutex::new(session)),
         })
+    }
+
+    /// Override the KakaoTalk Android client version sent in KakaoLink auth headers
+    /// (defaults to `IRIS_KAKAOTALK_VERSION` env var or `"26.10.1"`).
+    pub fn with_kakaotalk_version(mut self, version: impl Into<String>) -> Result<Self> {
+        self.kakaotalk_version = version.into();
+        let fresh = SessionState::fresh(&self.kakaotalk_version)?;
+        self.session = Arc::new(Mutex::new(fresh));
+        Ok(self)
     }
 
     /// Pre-authenticate with Kakao account servers using Iris's `/aot` token.
@@ -275,10 +296,10 @@ impl KakaoLink {
             "template_args": template_args,
         }))?;
 
+        let mut logged_in_this_attempt = false;
         let mut res = session
             .client
             .post("https://sharer.kakao.com/picker/link")
-            .headers(web_headers())
             .form(&[
                 ("app_key", app_key),
                 ("ka", ka),
@@ -288,24 +309,31 @@ impl KakaoLink {
             .send()
             .await?;
 
-        if res.url().path().starts_with("/login") {
+        if res.url().path().starts_with("/login") || matches!(res.status().as_u16(), 401 | 403) {
             let continue_url = res
                 .url()
                 .query_pairs()
                 .find(|(k, _)| k == "continue")
-                .map(|(_, v)| v.into_owned())
-                .ok_or_else(|| {
-                    KakaoLinkError::Login("missing continue URL on /login redirect".into())
-                })?;
+                .map(|(_, v)| v.into_owned());
 
             self.login_locked(session).await?;
+            logged_in_this_attempt = true;
 
-            res = session
-                .client
-                .get(&continue_url)
-                .headers(web_headers())
-                .send()
-                .await?;
+            res = if let Some(next_url) = continue_url {
+                session.client.get(&next_url).send().await?
+            } else {
+                session
+                    .client
+                    .post("https://sharer.kakao.com/picker/link")
+                    .form(&[
+                        ("app_key", app_key),
+                        ("ka", ka),
+                        ("validation_action", "custom"),
+                        ("validation_params", validation_params.as_str()),
+                    ])
+                    .send()
+                    .await?
+            };
         }
 
         if res.url().path().starts_with("/talk_tms_auth/service") {
@@ -314,16 +342,38 @@ impl KakaoLink {
             let continue_url = self
                 .solve_two_factor_auth(&session.client, &tfa_html)
                 .await?;
-            res = session
-                .client
-                .get(&continue_url)
-                .headers(web_headers())
-                .send()
-                .await?;
+            res = session.client.get(&continue_url).send().await?;
         }
 
         let html = res.text().await?;
-        parse_server_data(&html)
+        match parse_server_data(&html) {
+            Ok(data) => Ok(data),
+            Err(_) if !logged_in_this_attempt => {
+                // Cookie may have expired without redirecting to `/login`; re-login once and retry.
+                self.login_locked(session).await?;
+                let mut retry_res = session
+                    .client
+                    .post("https://sharer.kakao.com/picker/link")
+                    .form(&[
+                        ("app_key", app_key),
+                        ("ka", ka),
+                        ("validation_action", "custom"),
+                        ("validation_params", validation_params.as_str()),
+                    ])
+                    .send()
+                    .await?;
+                if retry_res.url().path().starts_with("/talk_tms_auth/service") {
+                    let tfa_html = retry_res.text().await?;
+                    let continue_url = self
+                        .solve_two_factor_auth(&session.client, &tfa_html)
+                        .await?;
+                    retry_res = session.client.get(&continue_url).send().await?;
+                }
+                let retry_html = retry_res.text().await?;
+                parse_server_data(&retry_html)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn login_locked(
@@ -337,12 +387,8 @@ impl KakaoLink {
             .map_err(|e| KakaoLinkError::Authorization(e.to_string()))?;
         let authorization = aot.authorization();
 
-        // Reset cookie jar cleanly before re-authenticating.
-        *session = SessionState::fresh()?;
-
-        if self.check_authorized(&session.client).await? {
-            return Ok(());
-        }
+        // Reset cookie jar cleanly before re-authenticating (no redundant check_authorized beforehand).
+        *session = SessionState::fresh(&self.kakaotalk_version)?;
 
         let tgt_token = self.get_tgt_token(&session.client, &authorization).await?;
         self.submit_tgt_token(&session.client, &tgt_token).await?;
@@ -384,7 +430,6 @@ impl KakaoLink {
 
         let res = client
             .post("https://accounts.kakao.com/api/v2/talk_tms_auth/poll_from_service.json")
-            .headers(web_headers())
             .json(&json!({
                 "_csrf": csrf,
                 "token": token,
@@ -414,7 +459,7 @@ impl KakaoLink {
                 ("os", "android"),
                 ("country_iso", "KR"),
                 ("lang", "ko"),
-                ("v", KAKAOTALK_VERSION),
+                ("v", self.kakaotalk_version.as_str()),
                 ("os_version", sdk.as_str()),
                 ("page", "additional_auth_with_token"),
                 ("additional_auth_token", two_factor_token),
@@ -447,7 +492,7 @@ impl KakaoLink {
                 ("client_id", client_id),
                 ("lang", "ko"),
                 ("os", "android"),
-                ("v", KAKAOTALK_VERSION),
+                ("v", self.kakaotalk_version.as_str()),
                 ("webview_v", "2"),
                 ("token", additional_auth_token),
                 ("talk_tms_auth_type", "from_service"),
@@ -466,14 +511,17 @@ impl KakaoLink {
     }
 
     async fn check_authorized(&self, client: &Client) -> std::result::Result<bool, KakaoLinkError> {
-        let mut headers = web_headers();
-        headers.insert(REFERER, HeaderValue::from_static("https://e.kakao.com/"));
         let res = client
             .get("https://e.kakao.com/api/v1/users/me")
-            .headers(headers)
+            .header(REFERER, HeaderValue::from_static("https://e.kakao.com/"))
             .send()
             .await?;
-        let body: Value = res.json().await?;
+        if !res.status().is_success() {
+            return Ok(false);
+        }
+        let Ok(body) = res.json::<Value>().await else {
+            return Ok(false);
+        };
         Ok(body["result"]["status"].as_str() == Some("VALID"))
     }
 
@@ -482,7 +530,7 @@ impl KakaoLink {
         client: &Client,
         tgt_token: &str,
     ) -> std::result::Result<(), KakaoLinkError> {
-        let mut headers = web_headers();
+        let mut headers = HeaderMap::new();
         headers.insert(
             "ka-tgt",
             HeaderValue::from_str(tgt_token)
@@ -504,7 +552,7 @@ impl KakaoLink {
     ) -> std::result::Result<String, KakaoLinkError> {
         let res = client
             .post("https://api-account.kakao.com/v1/auth/tgt")
-            .headers(app_headers(token)?)
+            .headers(app_headers(token, &self.kakaotalk_version)?)
             .form(&[
                 ("key_type", "talk_session_info"),
                 ("key", token),
@@ -566,6 +614,12 @@ impl IrisLink {
         })
     }
 
+    /// Override the KakaoTalk Android client version used in KakaoLink auth headers.
+    pub fn with_kakaotalk_version(mut self, version: impl Into<String>) -> Result<Self> {
+        self.client = self.client.with_kakaotalk_version(version)?;
+        Ok(self)
+    }
+
     /// Iris endpoint authority (`host:port`).
     pub fn iris_url(&self) -> &str {
         &self.iris_url
@@ -623,11 +677,14 @@ fn quote_like_python(input: &str) -> String {
     out
 }
 
-fn app_headers(token: &str) -> std::result::Result<HeaderMap, KakaoLinkError> {
+fn app_headers(
+    token: &str,
+    kakaotalk_version: &str,
+) -> std::result::Result<HeaderMap, KakaoLinkError> {
     let mut headers = HeaderMap::new();
     headers.insert(
         "A",
-        HeaderValue::from_str(&format!("android/{KAKAOTALK_VERSION}/ko"))
+        HeaderValue::from_str(&format!("android/{kakaotalk_version}/ko"))
             .map_err(|e| KakaoLinkError::Login(e.to_string()))?,
     );
     headers.insert(
@@ -637,7 +694,7 @@ fn app_headers(token: &str) -> std::result::Result<HeaderMap, KakaoLinkError> {
     );
     headers.insert(
         USER_AGENT,
-        HeaderValue::from_str(&format!("KT/{KAKAOTALK_VERSION} An/13 ko"))
+        HeaderValue::from_str(&format!("KT/{kakaotalk_version} An/14 ko"))
             .map_err(|e| KakaoLinkError::Login(e.to_string()))?,
     );
     headers.insert(
@@ -647,18 +704,18 @@ fn app_headers(token: &str) -> std::result::Result<HeaderMap, KakaoLinkError> {
     Ok(headers)
 }
 
-fn web_headers() -> HeaderMap {
+fn web_headers(kakaotalk_version: &str) -> std::result::Result<HeaderMap, KakaoLinkError> {
     let mut headers = HeaderMap::new();
-    let ua = format!("{ANDROID_WEBVIEW_UA} KAKAOTALK/{KAKAOTALK_VERSION} (INAPP)");
+    let ua = format!("{ANDROID_WEBVIEW_UA} KAKAOTALK/{kakaotalk_version} (INAPP)");
     headers.insert(
         USER_AGENT,
-        HeaderValue::from_str(&ua).expect("static UA header is valid"),
+        HeaderValue::from_str(&ua).map_err(|e| KakaoLinkError::Login(e.to_string()))?,
     );
     headers.insert(
         "X-Requested-With",
         HeaderValue::from_static("com.kakao.talk"),
     );
-    headers
+    Ok(headers)
 }
 
 pub(crate) fn extract_between<'a>(haystack: &'a str, start: &str, end: &str) -> Option<&'a str> {
@@ -704,11 +761,13 @@ pub(crate) fn search_picker_receiver(
     let wanted_room_type = search_room_type.as_wire_str();
 
     for receiver in candidates {
-        if let Some(chat_type) = receiver.get("chat_room_type").and_then(Value::as_str)
-            && let Some(wanted) = wanted_room_type
-            && chat_type != wanted
-        {
-            continue;
+        if let Some(wanted) = wanted_room_type {
+            // When a specific room type is requested, candidates without a matching
+            // `chat_room_type` (including `friends` entries) must NOT match.
+            let chat_type = receiver.get("chat_room_type").and_then(Value::as_str);
+            if chat_type != Some(wanted) {
+                continue;
+            }
         }
 
         let current_title = receiver
@@ -794,6 +853,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(friend["id"], 3);
+
+        // Friends lack `chat_room_type` and must NOT bypass an explicit SearchRoomType filter.
+        assert!(matches!(
+            search_picker_receiver(
+                "홍길동",
+                &data,
+                true,
+                SearchFrom::All,
+                SearchRoomType::OpenMultiChat
+            ),
+            Err(KakaoLinkError::ReceiverNotFound(_))
+        ));
 
         assert!(matches!(
             search_picker_receiver("없는방", &data, true, SearchFrom::All, SearchRoomType::All),

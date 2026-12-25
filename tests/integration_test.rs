@@ -452,3 +452,339 @@ async fn test_live_websocket_roundtrip_and_scheduler() -> Result<()> {
     run_handle.await.unwrap()?;
     Ok(())
 }
+
+#[tokio::test]
+async fn test_prefix_enforcement_multiline_and_no_prefix() -> Result<()> {
+    let bot = Client::builder("127.0.0.1:3000")?
+        .in_memory_kv()?
+        .prefix("!")
+        .command(
+            Command::new("hi", |ctx| async move {
+                ctx.reply("hi-ok").await?;
+                Ok(())
+            })
+            .alias("안녕"),
+        )
+        .command(
+            Command::new("echo", |ctx| async move {
+                ctx.reply(ctx.require_param()?).await?;
+                Ok(())
+            })
+            .check(Check::has_param()),
+        )
+        .command(
+            Command::new("raw", |ctx| async move {
+                ctx.reply("raw-ok").await?;
+                Ok(())
+            })
+            .no_prefix(),
+        )
+        .with_help_aliases(["help", "도움말"]);
+
+    let app = TestApp::new(bot).await?;
+
+    // Bare words MUST NOT bypass configured prefix!
+    assert!(app.send_message("hi").await?.is_empty());
+    assert!(app.send_message("안녕").await?.is_empty());
+    assert!(app.send_message("help").await?.is_empty());
+    assert!(app.send_message("도움말").await?.is_empty());
+
+    // Prefixed invocations work
+    assert_eq!(app.send_message("!hi").await?.texts(), vec!["hi-ok"]);
+    assert_eq!(app.send_message("!안녕").await?.texts(), vec!["hi-ok"]);
+    assert!(app.send_message("!도움말").await?.first_text().is_some());
+
+    // Opt-in `.no_prefix()` works both with and without prefix
+    assert_eq!(app.send_message("raw").await?.texts(), vec!["raw-ok"]);
+    assert_eq!(app.send_message("!raw").await?.texts(), vec!["raw-ok"]);
+
+    // Multiline & tab-separated commands work cleanly
+    assert_eq!(
+        app.send_message("!echo\n첫째줄\n둘째줄").await?.texts(),
+        vec!["첫째줄\n둘째줄"]
+    );
+    assert_eq!(
+        app.send_message("!echo\t탭인자").await?.texts(),
+        vec!["탭인자"]
+    );
+    // Whitespace-only parameter is treated as absent
+    assert!(app.send_message("!echo   \t ").await?.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_cooldown_not_burned_on_later_guard_failure_and_room_scoped_staff() -> Result<()> {
+    let bot = Client::builder("127.0.0.1:3000")?
+        .in_memory_kv()?
+        .prefix("!")
+        .command(
+            Command::new("say", |ctx| async move {
+                ctx.reply(format!("said:{}", ctx.require_param()?)).await?;
+                Ok(())
+            })
+            // Cooldown placed BEFORE has_param: missing param must NOT consume cooldown!
+            .check(Check::cooldown_per_user_or_reply(
+                Duration::from_secs(60),
+                "쿨다운중",
+            ))
+            .check(Check::has_param()),
+        )
+        .command(
+            Command::new("staffonly", |ctx| async move {
+                ctx.reply("staff-pass").await?;
+                Ok(())
+            })
+            .check(Check::room_staff()),
+        );
+
+    let app = TestApp::new(bot).await?;
+    app.server().seed_room_member_type(3001, 500, 1); // HOST in room 3001
+    app.server().seed_room_member_type(3002, 500, 2); // NORMAL in room 3002
+
+    // 1. Missing param fails `has_param` -> does NOT consume cooldown
+    assert!(app.send_message("!say").await?.is_empty());
+    // 2. Valid call right after succeeds!
+    assert_eq!(app.send_message("!say ok").await?.texts(), vec!["said:ok"]);
+    // 3. Subsequent call hits cooldown
+    assert_eq!(
+        app.send_message("!say again").await?.texts(),
+        vec!["쿨다운중"]
+    );
+
+    // 4. Room-scoped member_type: HOST in room 3001 passes, NORMAL in room 3002 denied
+    assert_eq!(
+        app.send(
+            TestMessage::new("!staffonly")
+                .from(500, "MultiRoomUser")
+                .in_room(3001, "RoomA")
+        )
+        .await?
+        .texts(),
+        vec!["staff-pass"]
+    );
+    assert!(
+        app.send(
+            TestMessage::new("!staffonly")
+                .from(500, "MultiRoomUser")
+                .in_room(3002, "RoomB")
+        )
+        .await?
+        .is_empty()
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_ask_consumes_reply_respects_global_guards_and_wait_for_event() -> Result<()> {
+    let bot = Client::builder("127.0.0.1:3000")?
+        .in_memory_kv()?
+        .prefix("!")
+        .check(Check::is_not_banned())
+        .on_command("ping", |ctx| async move {
+            ctx.reply("pong").await?;
+            Ok(())
+        })
+        .on_command("askcmd", |ctx| async move {
+            let ans = ctx.ask("아무거나 입력", Duration::from_secs(2)).await?;
+            if let Some(a) = ans {
+                ctx.reply(format!("got:{}", a.text())).await?;
+            }
+            Ok(())
+        })
+        .on_command("watchjoin", |ctx| async move {
+            let joined = ctx
+                .wait_for_event(Duration::from_secs(2), |ev| {
+                    ev.event == EventKind::NewMember
+                })
+                .await;
+            if let Some(ev) = joined {
+                ctx.reply(format!("joined:{}", ev.sender_name())).await?;
+            }
+            Ok(())
+        });
+
+    let app = TestApp::new(bot).await?;
+    app.ban_user(666)?;
+
+    // Start ask prompt as Alice (1001)
+    let handle = app.spawn(TestMessage::new("!askcmd").from(1001, "Alice"));
+    let prompt = app.wait_for_replies(1, Duration::from_secs(1)).await;
+    assert_eq!(prompt.texts(), vec!["아무거나 입력"]);
+
+    // Alice answers "!ping" -> consumed by `ask`, MUST NOT trigger `!ping` ("pong")!
+    app.bot()
+        .handle_raw_event(
+            TestMessage::new("!ping")
+                .from(1001, "Alice")
+                .into_raw_event(80),
+        )
+        .await?;
+    handle.await.unwrap()?;
+    let replies = app.server().drain_replies();
+    let texts: Vec<&str> = replies.iter().filter_map(|r| r.as_text()).collect();
+    assert_eq!(texts, vec!["아무거나 입력", "got:!ping"]);
+
+    // Test wait_for_event on NewMember
+    let join_handle = app.spawn(TestMessage::new("!watchjoin").from(1001, "Alice"));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // Banned user's NewMember event is filtered by global guard before event_bus
+    app.bot()
+        .handle_raw_event(
+            TestMessage::new("joined")
+                .origin("NEWMEM")
+                .from(666, "Banned")
+                .into_raw_event(81),
+        )
+        .await?;
+    // Legitimate user joins
+    app.bot()
+        .handle_raw_event(
+            TestMessage::new("joined")
+                .origin("NEWMEM")
+                .from(2002, "Newbie")
+                .into_raw_event(82),
+        )
+        .await?;
+    join_handle.await.unwrap()?;
+    let join_replies = app.server().drain_replies();
+    assert_eq!(join_replies[0].as_text(), Some("joined:Newbie"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_ws_ping_pong_graceful_drain_and_zero_interval_safety() -> Result<()> {
+    let server = MockIrisServer::start().await?;
+    let zero_ticks = Arc::new(AtomicUsize::new(0));
+    let zero_clone = zero_ticks.clone();
+
+    let bot = Client::with_parts(server.endpoint().clone(), KvStore::in_memory()?)
+        .prefix("!")
+        .auto_fetch_long_message(false)
+        .every_immediate("zero-safe", Duration::ZERO, move |_app| {
+            let t = zero_clone.clone();
+            async move {
+                t.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        })
+        .on_command("slow", |ctx| async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            ctx.reply("drained-ok").await?;
+            Ok(())
+        });
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let run_handle = tokio::spawn(async move {
+        bot.run_until(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    // Wait for WS connection
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while server.ws_subscribers() == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.ws_subscribers(), 1);
+
+    // 1. Server Ping must be answered with Pong!
+    server.send_ws_ping(b"keepalive");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while server.ws_pongs_received() == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(server.ws_pongs_received() >= 1);
+
+    // 2. Duration::ZERO scheduled job did not panic and ticked cleanly
+    assert!(zero_ticks.load(Ordering::Relaxed) >= 1);
+
+    // 3. Graceful shutdown drains in-flight slow handler before returning
+    server.broadcast_event(&TestMessage::new("!slow").into_raw_event(9100));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _ = shutdown_tx.send(());
+    run_handle.await.unwrap()?;
+
+    let replies = server.recorded_replies();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].as_text(), Some("drained-ok"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_validate_manifest_and_webhook_server() -> Result<()> {
+    let server = MockIrisServer::start().await?;
+
+    // Duplicate command triggers must be caught by `validate()`
+    let dup_bot = Client::builder(server.url())?
+        .in_memory_kv()?
+        .prefix("!")
+        .on_command("dup", |_| async { Ok(()) })
+        .on_command("dup", |_| async { Ok(()) });
+    assert!(dup_bot.validate().is_err());
+
+    // Help collision caught by `validate()`
+    let help_dup = Client::builder(server.url())?
+        .in_memory_kv()?
+        .prefix("!")
+        .on_command("help", |_| async { Ok(()) })
+        .with_help("help");
+    assert!(help_dup.validate().is_err());
+
+    // Valid bot passes validate(), emits structured manifest, and serves HTTP webhooks
+    let bot = Client::builder(server.url())?
+        .in_memory_kv()?
+        .prefix("!")
+        .auto_fetch_long_message(false)
+        .command(
+            Command::new("wh", |ctx| async move {
+                ctx.reply(format!("webhook:{}", ctx.require_param()?))
+                    .await?;
+                Ok(())
+            })
+            .desc("웹훅 테스트")
+            .check(Check::has_param()),
+        );
+    bot.validate()?;
+
+    let manifest = bot.manifest_json();
+    assert_eq!(manifest["prefixes"][0], "!");
+    assert_eq!(manifest["commands"][0]["effective_triggers"][0], "!wh");
+    assert_eq!(manifest["commands"][0]["guards"][0], "has_param");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let wh_bot = bot.clone();
+    let handle = tokio::spawn(async move {
+        wh_bot
+            .serve_webhook_listener(listener, async move {
+                let _ = rx.await;
+            })
+            .await
+    });
+
+    let http = reqwest::Client::new();
+    let health = http.get(format!("http://{addr}/health")).send().await?;
+    assert!(health.status().is_success());
+
+    let event = TestMessage::new("!wh hello-hook").into_raw_event(7001);
+    let post = http
+        .post(format!("http://{addr}/webhook"))
+        .json(&event)
+        .send()
+        .await?;
+    assert!(post.status().is_success());
+
+    let replies = server.recorded_replies();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].as_text(), Some("webhook:hello-hook"));
+
+    let _ = tx.send(());
+    handle.await.unwrap()?;
+    Ok(())
+}

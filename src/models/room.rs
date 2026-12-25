@@ -31,25 +31,32 @@ impl Room {
 
     /// Lazy-cached chat room type (e.g. `"MultiChat"`, `"DirectChat"`, `"OM"`).
     ///
-    /// Queries `SELECT type FROM chat_rooms WHERE id = ?` via Iris `/query`,
-    /// mirroring `Room.type` in `irispy-client`.
+    /// Queries `SELECT type FROM db1.chat_rooms WHERE id = ?` via Iris `/query`,
+    /// mirroring `Room.type` in `irispy-client`. Transient transport errors are not permanently cached.
     pub async fn room_type(&self) -> Option<&str> {
         self.room_type
-            .get_or_init(|| async {
-                let rows = self
+            .get_or_try_init(|| async {
+                match self
                     .api
                     .query(
-                        "SELECT type FROM chat_rooms WHERE id = ?",
+                        "SELECT type FROM db1.chat_rooms WHERE id = ? LIMIT 1",
                         vec![json!(self.id)],
                     )
                     .await
-                    .ok()?;
-                rows.first()
-                    .and_then(|row| row.get("type"))
-                    .and_then(|v| v.clone())
+                {
+                    Ok(rows) => {
+                        let rt = rows
+                            .first()
+                            .and_then(|row| row.get("type"))
+                            .and_then(|v| v.clone());
+                        Ok(rt)
+                    }
+                    Err(_) => Err(()),
+                }
             })
             .await
-            .as_deref()
+            .ok()
+            .and_then(|opt| opt.as_deref())
     }
 
     /// Fetch full room metadata (`GET /room/{id}`, Iris v0.36+).

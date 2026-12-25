@@ -89,9 +89,10 @@ Quote-aware `Args` methods:
 - `args.require_str("name") -> Result<String>`
 - `args.next::<T>() -> Result<Option<T>>` (any `FromStr`)
 - `args.require::<T>("name") -> Result<T>`
-- `args.rest() -> &str`
+- `args.rest() -> &str` (automatically excludes flags/options removed via `take_flag`/`take_option`)
 - `args.take_flag("--verbose") -> bool`
-- `args.take_option("--room") -> Option<String>`
+- `args.take_option("--room") -> Option<String>` (supports `--room="dev team"` embedded quotes)
+- Prefix note: when `.prefix("!")` is set, bare words without `!` do NOT trigger commands unless a command opts in via `.no_prefix()`. Multiline inputs (`!cmd\nbody`) are parsed automatically.
 
 ---
 
@@ -133,7 +134,7 @@ async fn quiz(ctx: ChatContext) -> Result<()> {
     Ok(())
 }
 ```
-Also: `ctx.wait_for_message(timeout, pred)`, `ctx.wait_for_room_message(timeout, pred)`, `ctx.wait_for_user_reply(timeout)`.
+Also: `ctx.wait_for_event(timeout, pred)` (any `EventKind`), `ctx.wait_for_message(timeout, pred)`, `ctx.wait_for_room_message(timeout, pred)`, `ctx.wait_for_user_reply(timeout)`. Note: `ctx.ask` consumes the user's answer so normal commands/triggers do not double-reply.
 
 ---
 
@@ -173,15 +174,25 @@ On `IrisApi`:
 
 ---
 
-## 9. Shared State, Scheduler & KakaoLink
+## 9. Shared State, Scheduler, Webhook, Introspection & KakaoLink
 
 ```rust
 let bot = Client::builder(&iris_url)?
     .with_state(reqwest::Client::new())
+    .http_timeout(Duration::from_secs(15))
+    .max_download_bytes(25 * 1024 * 1024)
+    .max_get_retries(2)
+    .on_ready(|app| async move { Ok(()) })      // fires once on initial connect
+    .on_reconnect(|app| async move { Ok(()) })  // fires on subsequent reconnects
     .every("hourly-ping", Duration::from_secs(3600), |app| async move {
         app.send_text(123456789, "정시 알림!").await?;
         Ok(())
     });
+
+bot.validate()?;                        // detect duplicate command/alias/help collisions
+let manifest = bot.manifest_json();     // structured JSON manifest for AI introspection
+// Run via WebSocket (`bot.run().await`) OR Iris HTTP webhook (`bot.serve_webhook("0.0.0.0:8080").await`)
+// Non-blocking SQLite KV wrappers: `ctx.kv().get_async(...)`, `put_async(...)`, `is_admin_async(...)`
 ```
 
 KakaoLink (feature `kakaolink`, enabled by default):
@@ -220,8 +231,8 @@ All commands honor `--url <IRIS_URL>` (or `IRIS_URL` / `.env`) and `--json` / `-
 - `iris-rs doctor` — Check Iris daemon status, WS connectivity, `bot_id_resolved`, SQLCipher
 - `iris-rs rooms [--limit 30] [--search "개발"] [--members <room_id>]`
 - `iris-rs send <room_id> "안녕"` or `echo "hi" | iris-rs send --room-name "개발팀" --image pic.png`
-- `iris-rs listen [--format jsonl] [--room <id|name>] [--origin MSG] [--match <regex>] [--count N] [--exec '<sh>']`
-  - `--exec` injects env vars: `IRIS_ROOM_ID`, `IRIS_ROOM_NAME`, `IRIS_SENDER_ID`, `IRIS_SENDER_NAME`, `IRIS_MSG`, `IRIS_MSG_ID`, `IRIS_ORIGIN`, `IRIS_EVENT_JSON`
+- `iris-rs listen [--format jsonl] [--room <id|name>] [--origin MSG] [--match <regex>] [--count N] [--exec '<sh>'] [--exec-concurrency 8]`
+  - `--exec` runs asynchronously (never blocking WS Ping/Pong) and injects: `IRIS_ROOM_ID`, `IRIS_ROOM_NAME`, `IRIS_SENDER_ID`, `IRIS_SENDER_NAME`, `IRIS_MSG`, `IRIS_MSG_ID`, `IRIS_ORIGIN`, `IRIS_EVENT_JSON`
 - `iris-rs history <room_id> [--limit 20] [--before <id>] [--user <uid>] [--types text,photo]`
 - `iris-rs msg <log_id> [--prev 1 | --next 1 | --reactions | --deleted]`
 - `iris-rs search "키워드" [--room <room_id>] [--limit 20]`
@@ -229,7 +240,7 @@ All commands honor `--url <IRIS_URL>` (or `IRIS_URL` / `.env`) and `--json` / `-
 - `iris-rs kakaolink config <app_key> <origin>` / `iris-rs kakaolink send "방이름" 12345 --args '{"k":"v"}'`
 - `iris-rs config get` / `iris-rs config set <key> <value>`
 - `iris-rs admin add|del|list`, `iris-rs ban add|del|list`, `iris-rs kv get|put|del|list|search`
-- `iris-rs init [dir] [--template modular|minimal]`
+- `iris-rs init [dir] [--template modular|minimal] [--iris-rs-version 0.1]`
 - `iris-rs service create|start|stop|restart|status`
 - `iris-rs schema [--live] [--table db1.chat_logs]` — Print KakaoTalk 26.10+ DB schema cheatsheet or introspect live DB tables/columns
 - `iris-rs llms` — Print this reference
@@ -260,7 +271,7 @@ Full reference: `docs/kakao_db_schema.md` (or run `iris-rs schema` / `iris-rs sc
 - `ctx.db().logs_since(room_id, since_epoch_sec, limit).await?`
 - `ctx.db().room_info(room_id).await?` (`Option<ChatRoomRecord>` with parsed `active_member_ids`, `room_type`, `link_id`, `private_name`)
 - `ctx.db().room_threads(room_id, limit).await?` (`Vec<ChatThreadRecord>`)
-- `ctx.db().open_link(link_id).await?` / `ctx.db().open_chat_members(link_id, limit).await?`
+- `ctx.db().open_link(link_id).await?` / `ctx.db().open_profile(link_id).await?` / `ctx.db().open_chat_members(link_id, limit).await?`
 - `ctx.db().log_meta(room_id, log_id).await?` / `ctx.db().room_message_stats(room_id, since_epoch, limit).await?`
 - Live introspection: `ctx.db().attached_databases().await?`, `ctx.db().tables("db1").await?`, `ctx.db().table_columns("db1", "chat_logs").await?`
 - Constants: `iris_rs::db::tables::*` & `iris_rs::db::cols::*`

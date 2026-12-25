@@ -52,7 +52,7 @@ impl Message {
         api: IrisApi,
     ) -> Self {
         let (command, param) = split_command_param(&msg);
-        let has_param = param.is_some();
+        let has_param = param.as_deref().is_some_and(|p| !p.trim().is_empty());
 
         let attachment = parse_attachment(&raw_attachment);
         let base = MessageType::base_type(msg_type);
@@ -96,7 +96,7 @@ impl Message {
                 let (command, param) = split_command_param(&full);
                 self.msg = full;
                 self.command = command;
-                self.has_param = param.is_some();
+                self.has_param = param.as_deref().is_some_and(|p| !p.trim().is_empty());
                 self.param = param;
             }
             Err(err) => {
@@ -156,6 +156,16 @@ impl Message {
             .as_ref()
             .map(|img| img.urls.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Returns `true` if this message carries a file attachment (`base_type == 6`,
+    /// or `base_type == 18` with file metadata as seen on KakaoTalk 26.10+).
+    pub fn is_file_attachment(&self) -> bool {
+        match self.base_type() {
+            6 => true,
+            18 => self.attachment.get("name").is_some() || self.attachment.get("size").is_some(),
+            _ => false,
+        }
     }
 
     /// Split `param` by ASCII/Unicode whitespace into argument tokens.
@@ -222,7 +232,7 @@ impl ChatImage {
 }
 
 fn split_command_param(msg: &str) -> (String, Option<String>) {
-    match msg.split_once(' ') {
+    match msg.split_once(char::is_whitespace) {
         Some((cmd, rest)) => (cmd.to_owned(), Some(rest.to_owned())),
         None => (msg.to_owned(), None),
     }

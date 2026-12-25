@@ -59,9 +59,9 @@ pub const LLMS_TXT: &str = include_str!("../llms.txt");
 
 pub use api::{IrisApi, MediaInput, MediaKind, RoomMessagesQuery, SearchRequest, SqlQuery};
 pub use args::Args;
-pub use bot::{Bot, Client, EventHandler};
+pub use bot::{Bot, BotManifest, Client, CommandManifest, EventHandler, SubcommandManifest};
 pub use command::{Command, Router};
-pub use db::{KAKAO_DB_SCHEMA_MD, KakaoDb};
+pub use db::{KAKAO_DB_SCHEMA_MD, KakaoDb, OpenProfileRecord};
 pub use endpoint::IrisEndpoint;
 pub use error::{Error, Result, ResultExt};
 pub use fmt::{MessageBuilder, Reply, read_more, see_more_separator};

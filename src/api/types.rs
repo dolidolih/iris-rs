@@ -625,6 +625,7 @@ impl MediaInput {
         self,
         http: &reqwest::Client,
         default_kind: MediaKind,
+        max_download_bytes: usize,
     ) -> Result<ResolvedMedia> {
         match self {
             Self::Bytes {
@@ -679,7 +680,7 @@ impl MediaInput {
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.split(';').next().unwrap_or(s).trim().to_owned())
                 });
-                let bytes = resp.bytes().await?.to_vec();
+                let bytes = read_bounded_body(resp, max_download_bytes, &url).await?;
                 let derived_name = name.or_else(|| {
                     url::Url::parse(&url).ok().and_then(|u| {
                         u.path_segments()
@@ -701,6 +702,36 @@ impl MediaInput {
             }
         }
     }
+}
+
+/// Stream a `reqwest::Response` body into memory while strictly enforcing `max_bytes`.
+pub(crate) async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    url: &str,
+) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(Error::Media(format!(
+            "download from '{url}' exceeds max size limit ({len} > {max_bytes} bytes)"
+        )));
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .map(|l| (l as usize).min(max_bytes).min(1024 * 1024))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(Error::Media(format!(
+                "download from '{url}' exceeded max size limit ({max_bytes} bytes)"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 impl From<Vec<u8>> for MediaInput {

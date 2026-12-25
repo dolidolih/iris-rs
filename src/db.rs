@@ -313,6 +313,34 @@ impl OpenLinkRecord {
     }
 }
 
+/// Bot's own OpenChat profile row from `db2.open_profile`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenProfileRecord {
+    pub link_id: i64,
+    pub user_id: i64,
+    pub nickname: Option<String>,
+    pub profile_image_url: Option<String>,
+    pub original_profile_image_url: Option<String>,
+    pub link_member_type: i32,
+}
+
+impl OpenProfileRecord {
+    pub const fn member_type(&self) -> MemberType {
+        MemberType::from_link_member_type(self.link_member_type)
+    }
+
+    fn from_row(row: &QueryRow) -> Self {
+        Self {
+            link_id: get_i64(row, "link_id").unwrap_or(0),
+            user_id: get_i64(row, "user_id").unwrap_or(0),
+            nickname: get_str(row, "nickname").map(ToOwned::to_owned),
+            profile_image_url: get_str(row, "profile_image_url").map(ToOwned::to_owned),
+            original_profile_image_url: get_str(row, "o_profile_image_url").map(ToOwned::to_owned),
+            link_member_type: get_i64(row, "link_member_type").unwrap_or(0) as i32,
+        }
+    }
+}
+
 /// Auto-decrypted row from `db2.open_chat_member`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenChatMemberRecord {
@@ -510,7 +538,24 @@ impl KakaoDb {
         Ok(rows.first().map(OpenLinkRecord::from_row))
     }
 
+    /// Fetch the bot account's own OpenChat profile from `db2.open_profile`.
+    pub async fn open_profile(&self, link_id: i64) -> Result<Option<OpenProfileRecord>> {
+        let rows = self
+            .api
+            .query(
+                "SELECT link_id, user_id, nickname, profile_image_url, o_profile_image_url, link_member_type \
+                 FROM db2.open_profile \
+                 WHERE link_id = ? LIMIT 1",
+                vec![json!(link_id)],
+            )
+            .await?;
+        Ok(rows.first().map(OpenProfileRecord::from_row))
+    }
+
     /// Fetch OpenChat members from `db2.open_chat_member` (auto-decrypts nicknames & profile URLs).
+    ///
+    /// Note: the bot account's own profile is stored separately in `db2.open_profile`
+    /// (see [`KakaoDb::open_profile`]).
     pub async fn open_chat_members(
         &self,
         link_id: i64,
@@ -544,7 +589,8 @@ impl KakaoDb {
         Ok(rows.iter().map(ChatLogMetaRecord::from_row).collect())
     }
 
-    /// Aggregate top talkers in a room since `since_epoch_sec` (`0` for all time).
+    /// Aggregate top talkers in a room since `since_epoch_sec` (`0` for all time),
+    /// counting only user/bot messages (`MSG`, `WRITE`, `POST`) and excluding system/feed logs.
     pub async fn room_message_stats(
         &self,
         room_id: i64,
@@ -557,6 +603,7 @@ impl KakaoDb {
                 "SELECT user_id, COUNT(*) AS msg_count, MAX(created_at) AS last_at \
                  FROM db1.chat_logs \
                  WHERE chat_id = ? AND deleted_at = 0 AND created_at >= ? \
+                   AND (v LIKE '%\"origin\":\"MSG\"%' OR v LIKE '%\"origin\":\"WRITE\"%' OR v LIKE '%\"origin\":\"POST\"%') \
                  GROUP BY user_id \
                  ORDER BY msg_count DESC LIMIT ?",
                 vec![json!(room_id), json!(since_epoch_sec), json!(limit)],

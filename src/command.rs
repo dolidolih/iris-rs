@@ -35,6 +35,7 @@ pub struct Command {
     pub(crate) guards: Vec<Guard>,
     pub(crate) middlewares: Vec<Middleware>,
     pub(crate) case_insensitive: bool,
+    pub(crate) allow_no_prefix: bool,
     pub(crate) hidden: bool,
     pub(crate) handler: Option<ChatHandlerFn>,
     pub(crate) subcommands: Vec<Command>,
@@ -55,6 +56,7 @@ impl Command {
             guards: Vec::new(),
             middlewares: Vec::new(),
             case_insensitive: false,
+            allow_no_prefix: false,
             hidden: false,
             handler: Some(into_chat_handler(handler)),
             subcommands: Vec::new(),
@@ -74,6 +76,7 @@ impl Command {
             guards: Vec::new(),
             middlewares: Vec::new(),
             case_insensitive: false,
+            allow_no_prefix: false,
             hidden: false,
             handler: None,
             subcommands: Vec::new(),
@@ -147,6 +150,12 @@ impl Command {
         self
     }
 
+    /// Allow this command to match without a bot-level prefix even when `.prefix(...)` is configured.
+    pub fn no_prefix(mut self) -> Self {
+        self.allow_no_prefix = true;
+        self
+    }
+
     /// Hide this command from auto-generated `!help` listings.
     pub fn hidden(mut self) -> Self {
         self.hidden = true;
@@ -163,12 +172,18 @@ impl Command {
             }
         };
 
+        let has_prefixes = prefixes.iter().any(|p| !p.is_empty());
         let names =
             std::iter::once(self.name.as_str()).chain(self.aliases.iter().map(String::as_str));
 
         for name in names {
-            // Exact literal match (handles explicit prefix like "!ping" or prefix-less mode)
-            if eq(name, token) {
+            let name_has_prefix = prefixes
+                .iter()
+                .any(|p| !p.is_empty() && name.starts_with(p.as_str()));
+
+            // Exact literal match ONLY when no prefix is configured, the command name itself
+            // already starts with a configured prefix (e.g. "!ping"), or `.no_prefix()` is set.
+            if (!has_prefixes || name_has_prefix || self.allow_no_prefix) && eq(name, token) {
                 return true;
             }
             // Prefix-stripped match (handles `.prefix("!")` + `Command::new("ping", ...)`)
@@ -183,6 +198,29 @@ impl Command {
             }
         }
         false
+    }
+
+    /// Compute every concrete trigger token this command responds to under `prefixes`
+    /// (used for collision detection in `Bot::validate`).
+    pub(crate) fn effective_triggers(&self, prefixes: &[String]) -> Vec<String> {
+        let has_prefixes = prefixes.iter().any(|p| !p.is_empty());
+        let names =
+            std::iter::once(self.name.as_str()).chain(self.aliases.iter().map(String::as_str));
+        let mut out = Vec::new();
+        for name in names {
+            let name_has_prefix = prefixes
+                .iter()
+                .any(|p| !p.is_empty() && name.starts_with(p.as_str()));
+            if !has_prefixes || name_has_prefix || self.allow_no_prefix {
+                out.push(name.to_owned());
+            }
+            for prefix in prefixes {
+                if !prefix.is_empty() && !name.starts_with(prefix.as_str()) {
+                    out.push(format!("{prefix}{name}"));
+                }
+            }
+        }
+        out
     }
 
     /// Match a subcommand name/alias directly against `sub_token`.

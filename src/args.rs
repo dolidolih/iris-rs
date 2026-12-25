@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 #[derive(Debug, Clone)]
 pub struct Args {
     raw: String,
+    effective_raw: String,
     tokens: Vec<TokenSpan>,
     cursor: usize,
 }
@@ -30,11 +31,13 @@ struct TokenSpan {
 }
 
 impl Args {
-    /// Parse a parameter string into quote-aware tokens (`"..."` and `'...'` supported).
+    /// Parse a parameter string into quote-aware tokens (`"..."` and `'...'` supported,
+    /// including embedded quotes such as `--tag="work item"`).
     pub fn parse(input: &str) -> Self {
         let tokens = tokenize(input);
         Self {
             raw: input.to_owned(),
+            effective_raw: input.to_owned(),
             tokens,
             cursor: 0,
         }
@@ -44,12 +47,13 @@ impl Args {
     pub fn empty() -> Self {
         Self {
             raw: String::new(),
+            effective_raw: String::new(),
             tokens: Vec::new(),
             cursor: 0,
         }
     }
 
-    /// Raw unparsed input string.
+    /// Raw unparsed input string (unmodified by `take_flag` / `take_option`).
     pub fn raw(&self) -> &str {
         &self.raw
     }
@@ -112,10 +116,11 @@ impl Args {
         })
     }
 
-    /// Return the remaining unconsumed portion of the original raw string (trimmed).
+    /// Return the remaining unconsumed portion of the input string (trimmed),
+    /// excluding any flags/options already removed via [`Args::take_flag`] or [`Args::take_option`].
     pub fn rest(&self) -> &str {
         match self.tokens.get(self.cursor) {
-            Some(tok) => self.raw[tok.start..].trim(),
+            Some(tok) => self.effective_raw[tok.start..].trim(),
             None => "",
         }
     }
@@ -136,7 +141,7 @@ impl Args {
             .iter()
             .position(|t| t.value == flag)
         {
-            self.tokens.remove(self.cursor + rel_idx);
+            self.remove_token_range(self.cursor + rel_idx, 1);
             true
         } else {
             false
@@ -150,18 +155,44 @@ impl Args {
         for (rel_idx, tok) in slice.iter().enumerate() {
             if let Some(val) = tok.value.strip_prefix(&eq_prefix) {
                 let owned = val.to_owned();
-                self.tokens.remove(self.cursor + rel_idx);
+                self.remove_token_range(self.cursor + rel_idx, 1);
                 return Some(owned);
             }
             if tok.value == name && rel_idx + 1 < slice.len() {
                 let abs = self.cursor + rel_idx;
                 let val = self.tokens[abs + 1].value.clone();
-                self.tokens.remove(abs + 1);
-                self.tokens.remove(abs);
+                self.remove_token_range(abs, 2);
                 return Some(val);
             }
         }
         None
+    }
+
+    /// Remove `count` contiguous tokens starting at `start_idx` and splice their span out of
+    /// `effective_raw` so subsequent calls to `rest()` stay accurate and cleanly spaced.
+    fn remove_token_range(&mut self, start_idx: usize, count: usize) {
+        let end_idx = start_idx + count - 1;
+        let mut span_start = self.tokens[start_idx].start;
+        let mut span_end = self.tokens[end_idx].end;
+
+        if let Some(next_tok) = self.tokens.get(end_idx + 1) {
+            // Consume trailing whitespace up to the next token (keeping any preceding separator).
+            span_end = next_tok.start;
+        } else if start_idx > 0 {
+            // Removing the last token(s): consume leading whitespace back to the previous token.
+            span_start = self.tokens[start_idx - 1].end;
+        } else {
+            span_start = 0;
+            span_end = self.effective_raw.len();
+        }
+
+        let removed_len = span_end.saturating_sub(span_start);
+        self.effective_raw.replace_range(span_start..span_end, "");
+        self.tokens.drain(start_idx..=end_idx);
+        for tok in &mut self.tokens[start_idx..] {
+            tok.start = tok.start.saturating_sub(removed_len);
+            tok.end = tok.end.saturating_sub(removed_len);
+        }
     }
 
     /// Slice of all remaining token strings.
@@ -175,8 +206,7 @@ impl Args {
 
 fn tokenize(input: &str) -> Vec<TokenSpan> {
     let mut out = Vec::new();
-    let bytes = input.as_bytes();
-    let len = bytes.len();
+    let len = input.len();
     let mut i = 0;
 
     while i < len {
@@ -194,49 +224,42 @@ fn tokenize(input: &str) -> Vec<TokenSpan> {
         }
 
         let start = i;
-        let first = input[i..].chars().next().unwrap();
-        if first == '"' || first == '\'' {
-            let quote = first;
-            i += 1;
-            let mut val = String::new();
-            while i < len {
-                let ch = input[i..].chars().next().unwrap();
-                if ch == '\\' && i + 1 < len {
-                    i += 1;
-                    let esc = input[i..].chars().next().unwrap();
-                    val.push(esc);
-                    i += esc.len_utf8();
-                } else if ch == quote {
-                    i += 1;
-                    break;
-                } else {
-                    val.push(ch);
-                    i += ch.len_utf8();
-                }
+        let mut val = String::new();
+        while i < len {
+            let ch = input[i..].chars().next().unwrap();
+            if ch.is_whitespace() {
+                break;
             }
-            out.push(TokenSpan {
-                value: val,
-                start,
-                end: i,
-            });
-        } else {
-            let mut val = String::new();
-            while i < len {
-                let ch = input[i..].chars().next().unwrap();
-                if ch.is_whitespace() {
-                    break;
+            if ch == '"' || ch == '\'' {
+                let quote = ch;
+                i += 1;
+                while i < len {
+                    let qch = input[i..].chars().next().unwrap();
+                    if qch == '\\' && i + 1 < len {
+                        i += 1;
+                        let esc = input[i..].chars().next().unwrap();
+                        val.push(esc);
+                        i += esc.len_utf8();
+                    } else if qch == quote {
+                        i += 1;
+                        break;
+                    } else {
+                        val.push(qch);
+                        i += qch.len_utf8();
+                    }
                 }
+            } else {
                 val.push(ch);
                 i += ch.len_utf8();
             }
-            out.push(TokenSpan {
-                value: val,
-                start,
-                end: i,
-            });
         }
+
+        out.push(TokenSpan {
+            value: val,
+            start,
+            end: i,
+        });
     }
 
-    let _ = out.last().map(|t| t.end);
     out
 }

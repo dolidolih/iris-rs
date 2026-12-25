@@ -21,6 +21,7 @@ pub struct InitOptions {
     pub iris_url: String,
     pub template: ScaffoldTemplate,
     pub iris_rs_path: Option<PathBuf>,
+    pub iris_rs_version: Option<String>,
     pub force: bool,
 }
 
@@ -37,12 +38,16 @@ pub fn scaffold_project(opts: &InitOptions) -> Result<InitSummary> {
     let mut created = Vec::new();
     let mut skipped = Vec::new();
 
-    let dependency_spec = match &opts.iris_rs_path {
-        Some(p) => format!(
+    let dependency_spec = match (&opts.iris_rs_path, &opts.iris_rs_version) {
+        (Some(p), _) => format!(
             "iris-rs = {{ path = {:?}, default-features = false, features = [\"kakaolink\"] }}",
             p.to_string_lossy()
         ),
-        None => "iris-rs = { git = \"https://github.com/dolidolih/iris-rs\", default-features = false, features = [\"kakaolink\"] }".to_string(),
+        (None, Some(ver)) => format!(
+            "iris-rs = {{ version = {:?}, default-features = false, features = [\"kakaolink\"] }}",
+            ver
+        ),
+        (None, None) => "iris-rs = { git = \"https://github.com/dolidolih/iris-rs\", default-features = false, features = [\"kakaolink\"] }".to_string(),
     };
 
     let cargo_toml = format!(

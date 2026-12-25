@@ -268,7 +268,7 @@ async fn test_kakao_db_typed_helpers_and_introspection() -> Result<()> {
     log_row.insert("created_at".into(), Some("1700000100".into()));
     log_row.insert("deleted_at".into(), Some("0".into()));
     log_row.insert("v".into(), Some(r#"{"origin":"MSG","enc":31}"#.into()));
-    server.mock_query("FROM db1.chat_logs", vec![log_row]);
+    server.mock_query("ORDER BY _id DESC", vec![log_row]);
 
     let mut member_row = iris_rs::api::QueryRow::new();
     member_row.insert("link_id".into(), Some("555".into()));
@@ -299,6 +299,159 @@ async fn test_kakao_db_typed_helpers_and_introspection() -> Result<()> {
     // Reject SQL injection attempts in schema/table identifier validation
     assert!(db.tables("db1; DROP TABLE chat_logs").await.is_err());
     assert!(db.table_columns("db1", "chat_logs; --").await.is_err());
+
+    // OpenProfile helper & room_message_stats origin filtering
+    let mut prof_row = iris_rs::api::QueryRow::new();
+    prof_row.insert("link_id".into(), Some("555".into()));
+    prof_row.insert("user_id".into(), Some("999999".into()));
+    prof_row.insert("nickname".into(), Some("MyBot".into()));
+    prof_row.insert("link_member_type".into(), Some("8".into()));
+    server.mock_query("FROM db2.open_profile", vec![prof_row]);
+
+    let prof = db.open_profile(555).await?.expect("open_profile");
+    assert_eq!(prof.nickname.as_deref(), Some("MyBot"));
+    assert_eq!(prof.member_type(), MemberType::Bot);
+
+    let mut stat_row = iris_rs::api::QueryRow::new();
+    stat_row.insert("user_id".into(), Some("10".into()));
+    stat_row.insert("msg_count".into(), Some("42".into()));
+    stat_row.insert("last_at".into(), Some("1700000999".into()));
+    server.mock_query("\"origin\":\"MSG\"", vec![stat_row]);
+    let stats = db.room_message_stats(2001, 0, 5).await?;
+    assert_eq!(stats.len(), 1);
+    assert_eq!(stats[0].msg_count, 42);
+
+    Ok(())
+}
+
+#[test]
+fn test_args_rest_after_flag_option_and_embedded_quotes() {
+    let mut a1 = Args::parse("오늘 회의 --urgent 3시");
+    assert!(a1.take_flag("--urgent"));
+    assert_eq!(a1.rest(), "오늘 회의 3시");
+    assert_eq!(a1.raw(), "오늘 회의 --urgent 3시");
+
+    let mut a2 = Args::parse("회의 --tag work 준비");
+    assert_eq!(a2.take_option("--tag").as_deref(), Some("work"));
+    assert_eq!(a2.rest(), "회의 준비");
+
+    let mut a3 = Args::parse("회의 준비 --urgent");
+    assert!(a3.take_flag("--urgent"));
+    assert_eq!(a3.rest(), "회의 준비");
+
+    let mut a4 = Args::parse(r#"--tag="work item" 나머지 텍스트"#);
+    assert_eq!(a4.take_option("--tag").as_deref(), Some("work item"));
+    assert_eq!(a4.rest(), "나머지 텍스트");
+}
+
+#[tokio::test]
+async fn test_api_resilience_errors_fallback_retries_bounds_and_2610_events() -> Result<()> {
+    let server = MockIrisServer::start().await?;
+    let api = IrisApi::new(server.endpoint().clone());
+
+    // 1. ApiResponse { success: false } must be returned as Err(Error::Api)
+    server.set_fail_replies(Some("send queue full".into()));
+    let err = api.reply(2001, "fail me", None).await.unwrap_err();
+    assert!(err.to_string().contains("send queue full"));
+    server.set_fail_replies(None);
+
+    // 2. query_bulk falls back even when legacy server responds with HTTP 400 "missing query"
+    server.set_legacy_query_mode(true);
+    let bulk = api
+        .query_bulk(vec![
+            SqlQuery::new(
+                "SELECT type FROM db1.chat_rooms WHERE id = ?",
+                vec![json!(2001)],
+            ),
+            SqlQuery::new(
+                "SELECT type FROM db1.chat_rooms WHERE id = ?",
+                vec![json!(2001)],
+            ),
+        ])
+        .await?;
+    assert_eq!(bulk.len(), 2);
+    assert_eq!(bulk[0][0]["type"].as_deref(), Some("MultiChat"));
+    server.set_legacy_query_mode(false);
+
+    // 3. Transient GET 503 errors are automatically retried
+    server.fail_next_gets(2);
+    let cfg = api.get_config().await?;
+    assert_eq!(cfg.bot_id, 999_999);
+
+    // 4. fetch_bytes enforces max_download_bytes
+    let bounded = api.clone().with_max_download_bytes(1024);
+    let small_url = format!("{}/blob/512", server.endpoint().http_base());
+    let big_url = format!("{}/blob/4096", server.endpoint().http_base());
+    assert_eq!(bounded.fetch_bytes(&small_url).await?.len(), 512);
+    assert!(bounded.fetch_bytes(&big_url).await.is_err());
+
+    // 5. get_source on missing message does NOT perform wasted legacy SQL fallback
+    let bot = Client::with_parts(server.endpoint().clone(), KvStore::in_memory()?)
+        .prefix("!")
+        .on_command("checksrc", |ctx| async move {
+            assert!(ctx.get_source().await?.is_none());
+            ctx.reply("none-ok").await?;
+            Ok(())
+        });
+    let app = TestApp::new(bot).await?;
+    app.server().reset_query_count();
+    let res = app
+        .send(TestMessage::new("!checksrc").as_reply_to(999_999_999))
+        .await?;
+    assert_eq!(res.texts(), vec!["none-ok"]);
+    assert_eq!(app.server().query_count(), 0);
+
+    // 6. KakaoTalk 26.10+ POST origin & type=18 file attachment helper
+    assert_eq!(EventKind::from_origin(Some("POST")), EventKind::SelfMessage);
+    assert_eq!(MessageType::classify(18, "POST"), "current_user");
+    let file_msg = Message::from_raw_parts(
+        10,
+        18,
+        "report.pdf".into(),
+        json!({"name": "report.pdf", "size": 1234}).to_string(),
+        json!({"origin": "MSG"}),
+        None,
+        api.clone(),
+    );
+    assert!(file_msg.is_file_attachment());
+
+    // 7. OnceCell does not permanently cache transient network errors (test via Avatar::bytes)
+    let server_for_retry = server.clone();
+    let blob_url = format!("{}/blob/64", server.endpoint().http_base());
+    let transient_bot = Client::with_parts(server.endpoint().clone(), KvStore::in_memory()?)
+        .max_get_retries(0)
+        .prefix("!")
+        .on_command("retryavatar", move |ctx| {
+            let srv = server_for_retry.clone();
+            async move {
+                // Resolve and cache avatar URL first, then fail the first blob download with 503.
+                assert!(ctx.sender.avatar().url().await.is_some());
+                srv.fail_next_gets(1);
+                let first = ctx.sender.avatar().bytes().await.map(|b| b.len());
+                // Transient 503 must NOT poison OnceCell; second call succeeds!
+                let second = ctx.sender.avatar().bytes().await.map(|b| b.len());
+                ctx.reply(format!("{first:?}|{second:?}")).await?;
+                Ok(())
+            }
+        });
+    server.seed_user(MockUser {
+        id: 777,
+        name: "RecoveredUser".into(),
+        avatar_url: Some(blob_url),
+        link_member_type: None,
+    });
+    transient_bot
+        .handle_raw_event(
+            TestMessage::new("!retryavatar")
+                .from(777, "RecoveredUser")
+                .into_raw_event(55),
+        )
+        .await?;
+    let retry_replies = server.drain_replies();
+    assert_eq!(
+        retry_replies.last().and_then(|r| r.as_text()),
+        Some("None|Some(64)")
+    );
 
     Ok(())
 }
