@@ -6,7 +6,9 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum KakaoLinkError {
     /// `app_key` or `origin` was not configured.
-    #[error("KakaoLink app_key or origin is missing (run `iris-rs kakaolink <app_key> <origin>`)")]
+    #[error(
+        "KakaoLink app_key or origin is missing (run `iris-rs kakaolink config <app_key> <origin>`)"
+    )]
     MissingConfig,
 
     /// Failed to obtain AOT token from the Iris server.

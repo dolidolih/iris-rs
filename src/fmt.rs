@@ -22,6 +22,68 @@ pub fn read_more(summary: impl AsRef<str>, body: impl AsRef<str>) -> String {
     )
 }
 
+/// Split `text` into UTF-8 char-safe chunks of at most `max_chars` Unicode scalar values,
+/// preferring newline (`\n`) boundaries, then whitespace boundaries, and finally exact
+/// character boundaries when a single token exceeds `max_chars`.
+///
+/// If `max_chars == 0`, it is treated as `1`. Returns an empty `Vec` for empty input.
+pub fn split_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let max_chars = max_chars.max(1);
+    let mut chunks = Vec::new();
+    let mut remaining = text;
+
+    while !remaining.is_empty() {
+        let Some((limit_byte, next_ch)) = remaining.char_indices().nth(max_chars) else {
+            chunks.push(remaining.to_owned());
+            break;
+        };
+
+        // If the character immediately after the max_chars window is a newline or whitespace,
+        // split cleanly right at limit_byte without breaking a word or line.
+        if next_ch == '\n' {
+            chunks.push(remaining[..limit_byte].to_owned());
+            remaining = &remaining[limit_byte + 1..];
+            continue;
+        }
+        if next_ch.is_whitespace() {
+            chunks.push(remaining[..limit_byte].to_owned());
+            let after = &remaining[limit_byte..];
+            remaining = after.trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
+            continue;
+        }
+
+        let window = &remaining[..limit_byte];
+
+        // 1. Prefer splitting at the last newline inside the window.
+        if let Some(nl_pos) = window.rfind('\n')
+            && nl_pos > 0
+        {
+            chunks.push(window[..nl_pos].to_owned());
+            remaining = &remaining[nl_pos + 1..];
+            continue;
+        }
+
+        // 2. Next prefer splitting at the last whitespace boundary inside the window.
+        if let Some((ws_pos, ws_ch)) = window.char_indices().rev().find(|(_, c)| c.is_whitespace())
+            && !window[..ws_pos].trim_end().is_empty()
+        {
+            chunks.push(window[..ws_pos].trim_end().to_owned());
+            let after = &remaining[ws_pos + ws_ch.len_utf8()..];
+            remaining = after.trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
+            continue;
+        }
+
+        // 3. Fall back to the exact UTF-8 character boundary at `max_chars`.
+        chunks.push(window.to_owned());
+        remaining = &remaining[limit_byte..];
+    }
+
+    chunks
+}
+
 /// Fluent, Discord-embed-inspired text message builder tailored for KakaoTalk.
 ///
 /// # Example
@@ -42,6 +104,7 @@ pub fn read_more(summary: impl AsRef<str>, body: impl AsRef<str>) -> String {
 pub struct MessageBuilder {
     lines: Vec<String>,
     read_more_body: Option<String>,
+    auto_fold_threshold: Option<usize>,
 }
 
 impl MessageBuilder {
@@ -91,13 +154,40 @@ impl MessageBuilder {
         self
     }
 
+    /// Automatically fold the built message behind KakaoTalk's `"전체보기"` separator when
+    /// its character length exceeds `threshold_chars` and no explicit [`Self::read_more`] body
+    /// was configured.
+    pub fn auto_fold(mut self, threshold_chars: usize) -> Self {
+        self.auto_fold_threshold = Some(threshold_chars);
+        self
+    }
+
     /// Finalize the message string.
     pub fn build(self) -> String {
         let head = self.lines.join("\n");
-        match self.read_more_body {
-            Some(body) => read_more(head, body),
-            None => head,
+        if let Some(body) = self.read_more_body {
+            return read_more(head, body);
         }
+        if let Some(threshold) = self.auto_fold_threshold
+            && let Some((split_byte, _)) = head.char_indices().nth(threshold)
+        {
+            let prefix = &head[..split_byte];
+            if let Some(nl_pos) = prefix.rfind('\n')
+                && nl_pos > 0
+            {
+                return read_more(&head[..nl_pos], &head[nl_pos + 1..]);
+            }
+            if let Some((ws_pos, ws_ch)) =
+                prefix.char_indices().rev().find(|(_, c)| c.is_whitespace())
+                && !prefix[..ws_pos].trim_end().is_empty()
+            {
+                let summary = prefix[..ws_pos].trim_end();
+                let body = head[ws_pos + ws_ch.len_utf8()..].trim_start();
+                return read_more(summary, body);
+            }
+            return read_more(prefix, &head[split_byte..]);
+        }
+        head
     }
 }
 
@@ -155,6 +245,18 @@ impl Reply {
         }
     }
 
+    /// Set or replace the text content of this reply (allows combining text with images or media).
+    pub fn with_text(mut self, content: impl Into<String>) -> Self {
+        self.text = Some(content.into());
+        self
+    }
+
+    /// Attach a single video/audio/file media payload to this reply.
+    pub fn with_media(mut self, media: MediaInput) -> Self {
+        self.media = Some(media);
+        self
+    }
+
     /// Attach an additional image to this reply.
     pub fn add_image(mut self, image: impl Into<MediaInput>) -> Self {
         self.images.push(image.into());
@@ -200,5 +302,94 @@ impl Reply {
             success: true,
             message: Some("No-op empty reply".into()),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_message_builder_auto_fold() {
+        let short = MessageBuilder::new()
+            .title("Status")
+            .line("OK")
+            .auto_fold(50)
+            .build();
+        assert!(!short.contains(&see_more_separator()));
+        assert_eq!(short, "[Status]\nOK");
+
+        let long = MessageBuilder::new()
+            .title("Report")
+            .line("First detail line")
+            .line("Second detail line")
+            .auto_fold(15)
+            .build();
+        assert!(long.starts_with("[Report]"));
+        assert!(long.contains(&see_more_separator()));
+        assert!(long.ends_with("First detail line\nSecond detail line"));
+
+        // Explicit read_more takes precedence over auto_fold.
+        let explicit = MessageBuilder::new()
+            .line("A".repeat(40))
+            .read_more("Hidden")
+            .auto_fold(10)
+            .build();
+        assert_eq!(explicit.matches(&see_more_separator()).count(), 1);
+        assert!(explicit.ends_with("Hidden"));
+
+        // Multi-byte UTF-8 without spaces or newlines folds safely on char boundaries.
+        let korean = MessageBuilder::new()
+            .line("가나다라마바사아자차")
+            .auto_fold(4)
+            .build();
+        assert!(korean.starts_with("가나다라"));
+        assert!(korean.contains(&see_more_separator()));
+        assert!(korean.ends_with("마바사아자차"));
+    }
+
+    #[test]
+    fn test_split_chunks_boundaries_and_utf8() {
+        assert!(split_chunks("", 10).is_empty());
+        assert_eq!(split_chunks("short", 10), vec!["short"]);
+        assert_eq!(
+            split_chunks("line1\nline2\nline3", 8),
+            vec!["line1", "line2", "line3"]
+        );
+        assert_eq!(
+            split_chunks("line1\nline2\nline3", 11),
+            vec!["line1\nline2", "line3"]
+        );
+        assert_eq!(
+            split_chunks("hello world again", 8),
+            vec!["hello", "world", "again"]
+        );
+        assert_eq!(split_chunks("hello world", 5), vec!["hello", "world"]);
+        assert_eq!(
+            split_chunks("가나다라마바사아자차", 4),
+            vec!["가나다라", "마바사아", "자차"]
+        );
+        assert_eq!(
+            split_chunks("😀😁😂😃😄😅", 2),
+            vec!["😀😁", "😂😃", "😄😅"]
+        );
+        assert_eq!(split_chunks("abc", 0), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn test_reply_with_text_and_with_media_composition() {
+        let reply = Reply::text("첨부파일입니다")
+            .with_media(MediaInput::document("report.pdf", vec![1, 2, 3]));
+        assert_eq!(reply.text.as_deref(), Some("첨부파일입니다"));
+        assert!(reply.media.is_some());
+
+        let reply2 = Reply::media(MediaInput::document("a.txt", vec![9]))
+            .with_text("설명")
+            .room(2001)
+            .thread(55);
+        assert_eq!(reply2.text.as_deref(), Some("설명"));
+        assert!(reply2.media.is_some());
+        assert_eq!(reply2.room_id, Some(2001));
+        assert_eq!(reply2.thread_id, Some(55));
     }
 }

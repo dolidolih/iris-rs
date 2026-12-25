@@ -25,6 +25,8 @@ pub use types::*;
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
 /// Default HTTP request timeout (30 seconds).
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default HTTP TCP connect timeout (10 seconds).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default retry count for transient idempotent GET errors.
 pub const DEFAULT_MAX_GET_RETRIES: u32 = 2;
 
@@ -33,7 +35,9 @@ pub const DEFAULT_MAX_GET_RETRIES: u32 = 2;
 pub struct IrisApi {
     endpoint: IrisEndpoint,
     http: Client,
+    custom_client: bool,
     timeout: Duration,
+    connect_timeout: Duration,
     max_download_bytes: usize,
     max_get_retries: u32,
 }
@@ -42,14 +46,17 @@ impl IrisApi {
     /// Create a new `IrisApi` targeting the given endpoint (e.g. `"127.0.0.1:3000"`).
     pub fn new(endpoint: IrisEndpoint) -> Self {
         let timeout = DEFAULT_HTTP_TIMEOUT;
+        let connect_timeout = DEFAULT_CONNECT_TIMEOUT;
         let http = Client::builder()
-            .timeout(timeout)
+            .connect_timeout(connect_timeout)
             .build()
             .expect("failed to build reqwest client");
         Self {
             endpoint,
             http,
+            custom_client: false,
             timeout,
+            connect_timeout,
             max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
             max_get_retries: DEFAULT_MAX_GET_RETRIES,
         }
@@ -65,37 +72,52 @@ impl IrisApi {
         Self {
             endpoint,
             http,
+            custom_client: true,
             timeout: DEFAULT_HTTP_TIMEOUT,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
             max_get_retries: DEFAULT_MAX_GET_RETRIES,
         }
     }
 
     /// Clone this client targeting a different [`IrisEndpoint`] while keeping timeout,
-    /// download size limit, retry count, and HTTP pool settings.
+    /// connect timeout, download size limit, retry count, and HTTP pool settings.
     pub fn with_endpoint(&self, endpoint: IrisEndpoint) -> Self {
         Self {
             endpoint,
             http: self.http.clone(),
+            custom_client: self.custom_client,
             timeout: self.timeout,
+            connect_timeout: self.connect_timeout,
             max_download_bytes: self.max_download_bytes,
             max_get_retries: self.max_get_retries,
         }
     }
 
-    /// Configure the HTTP request timeout (rebuilds the internal `reqwest::Client`).
+    /// Configure the per-request HTTP timeout without discarding any custom `reqwest::Client`.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        let timeout = timeout.max(Duration::from_millis(100));
-        self.timeout = timeout;
-        self.http = Client::builder()
-            .timeout(timeout)
-            .build()
-            .expect("failed to build reqwest client");
+        self.timeout = timeout.max(Duration::from_millis(100));
         self
     }
 
-    /// Configure the maximum allowed response body size in bytes for [`IrisApi::fetch_bytes`]
-    /// and [`MediaInput::Url`] downloads (default: 50 MiB).
+    /// Configure the TCP connect timeout (default: 10 seconds).
+    ///
+    /// Rebuilds the internal `reqwest::Client` when not using a custom client supplied
+    /// via [`IrisApi::with_client`].
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        let timeout = timeout.max(Duration::from_millis(100));
+        self.connect_timeout = timeout;
+        if !self.custom_client {
+            self.http = Client::builder()
+                .connect_timeout(timeout)
+                .build()
+                .expect("failed to build reqwest client");
+        }
+        self
+    }
+
+    /// Configure the maximum allowed response body size in bytes for [`IrisApi::fetch_bytes`],
+    /// [`MediaInput::File`], and [`MediaInput::Url`] downloads (default: 50 MiB).
     pub fn with_max_download_bytes(mut self, max_bytes: usize) -> Self {
         self.max_download_bytes = max_bytes.max(1);
         self
@@ -107,9 +129,14 @@ impl IrisApi {
         self
     }
 
-    /// Configured HTTP timeout.
+    /// Configured per-request HTTP timeout.
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    /// Configured HTTP TCP connect timeout.
+    pub fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
     }
 
     /// Configured maximum download byte limit.
@@ -138,9 +165,9 @@ impl IrisApi {
     }
 
     /// Download arbitrary bytes from an external URL (e.g. KakaoTalk CDN media/avatars),
-    /// enforcing [`IrisApi::max_download_bytes`].
+    /// retrying transient GET errors and enforcing [`IrisApi::max_download_bytes`].
     pub async fn fetch_bytes(&self, url: &str) -> Result<Bytes> {
-        let resp = self.http.get(url).send().await?;
+        let resp = self.send_get_response_with_retry(url, &[]).await?;
         let status = resp.status();
         if !status.is_success() {
             return Err(Error::Api {
@@ -194,9 +221,7 @@ impl IrisApi {
 
         let mut encoded = Vec::with_capacity(images.len());
         for img in images {
-            let resolved = img
-                .resolve(&self.http, MediaKind::Image, self.max_download_bytes)
-                .await?;
+            let resolved = img.resolve(self, MediaKind::Image).await?;
             encoded.push(resolved.to_image_element());
         }
 
@@ -221,9 +246,7 @@ impl IrisApi {
         media: MediaInput,
         thread_id: Option<i64>,
     ) -> Result<ApiResponse> {
-        let resolved = media
-            .resolve(&self.http, MediaKind::File, self.max_download_bytes)
-            .await?;
+        let resolved = media.resolve(self, MediaKind::File).await?;
         if resolved.kind == MediaKind::Image {
             let mut body = json!({
                 "type": "image_multiple",
@@ -273,18 +296,19 @@ impl IrisApi {
     /// Automatically falls back to individual `/query` requests if connected to an older Iris server
     /// that does not yet support bulk `queries` (whether it responds with HTTP 200 or 400/500).
     pub async fn query_bulk(&self, queries: Vec<SqlQuery>) -> Result<Vec<Vec<QueryRow>>> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
         let body = json!({ "queries": queries });
         let raw: Value = match self.post_json("/query", &body).await {
             Ok(v) => v,
-            Err(Error::Api { message, .. })
-                if message.to_ascii_lowercase().contains("missing query") =>
-            {
+            Err(Error::Api { message, .. }) if is_legacy_missing_query_error(&message) => {
                 return self.query_bulk_fallback(queries).await;
             }
             Err(err) => return Err(err),
         };
         if let Some(err) = raw.get("error").and_then(Value::as_str) {
-            if err.to_ascii_lowercase().contains("missing query") {
+            if is_legacy_missing_query_error(err) {
                 return self.query_bulk_fallback(queries).await;
             }
             return Err(Error::Api {
@@ -319,6 +343,12 @@ impl IrisApi {
             body["user_id"] = json!(uid);
         }
         let resp: DecryptResponse = self.post_json("/decrypt", &body).await?;
+        if let Some(err) = resp.error {
+            return Err(Error::Api {
+                status: 200,
+                message: err,
+            });
+        }
         Ok(resp.plain_text)
     }
 
@@ -442,7 +472,7 @@ impl IrisApi {
     pub async fn get_room_members(&self, room_id: i64) -> Result<Vec<RoomMember>> {
         #[derive(Deserialize)]
         struct Wrapper {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "de_null_default")]
             members: Vec<RoomMember>,
         }
         let wrapped: Option<Wrapper> = self
@@ -475,7 +505,7 @@ impl IrisApi {
     pub async fn get_reactions(&self, log_id: i64) -> Result<Vec<Reaction>> {
         #[derive(Deserialize)]
         struct Wrapper {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "de_null_default")]
             reactions: Vec<Reaction>,
         }
         let wrapped: Option<Wrapper> = self.get_payload(&format!("/reactions/{log_id}")).await?;
@@ -570,14 +600,20 @@ impl IrisApi {
 
     /// Permanently delete `chat_logs` older than `days` (`DELETE /chat/logs?days=...`).
     pub async fn purge_chat_logs(&self, days: f64) -> Result<PurgeLogsResult> {
+        if !days.is_finite() || days <= 0.0 {
+            return Err(Error::InvalidInput(format!(
+                "purge_chat_logs requires a finite positive number of days, got {days}"
+            )));
+        }
         let url = self.endpoint.url("/chat/logs");
         let resp = self
             .http
             .delete(&url)
+            .timeout(self.timeout)
             .query(&[("days", days.to_string())])
             .send()
             .await?;
-        let env: PayloadEnvelope<PurgeLogsResult> = Self::parse_response(resp).await?;
+        let env: PayloadEnvelope<PurgeLogsResult> = self.parse_response(resp).await?;
         Self::unwrap_payload(env)?.ok_or_else(|| Error::Api {
             status: 200,
             message: "empty purge response".into(),
@@ -614,14 +650,14 @@ impl IrisApi {
         self.send_get_with_retry(&url, &[]).await
     }
 
-    async fn send_get_with_retry<T: DeserializeOwned>(
+    pub(crate) async fn send_get_response_with_retry(
         &self,
         url: &str,
         query: &[(String, String)],
-    ) -> Result<T> {
+    ) -> Result<reqwest::Response> {
         let mut attempt: u32 = 0;
         loop {
-            let mut req = self.http.get(url);
+            let mut req = self.http.get(url).timeout(self.timeout);
             if !query.is_empty() {
                 req = req.query(query);
             }
@@ -630,17 +666,19 @@ impl IrisApi {
                     let status = resp.status();
                     if matches!(status.as_u16(), 502..=504) && attempt < self.max_get_retries {
                         attempt += 1;
-                        let backoff = Duration::from_millis(150 * (1u64 << (attempt - 1)));
+                        let shift = (attempt - 1).min(10);
+                        let backoff = Duration::from_millis(150u64.saturating_mul(1u64 << shift));
                         tokio::time::sleep(backoff).await;
                         continue;
                     }
-                    return Self::parse_response(resp).await;
+                    return Ok(resp);
                 }
                 Err(err) => {
                     let transient = err.is_timeout() || err.is_connect() || err.is_request();
                     if transient && attempt < self.max_get_retries {
                         attempt += 1;
-                        let backoff = Duration::from_millis(150 * (1u64 << (attempt - 1)));
+                        let shift = (attempt - 1).min(10);
+                        let backoff = Duration::from_millis(150u64.saturating_mul(1u64 << shift));
                         tokio::time::sleep(backoff).await;
                         continue;
                     }
@@ -648,6 +686,15 @@ impl IrisApi {
                 }
             }
         }
+    }
+
+    async fn send_get_with_retry<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        query: &[(String, String)],
+    ) -> Result<T> {
+        let resp = self.send_get_response_with_retry(url, query).await?;
+        self.parse_response(resp).await
     }
 
     async fn post_api_response<B: serde::Serialize>(
@@ -675,10 +722,11 @@ impl IrisApi {
         let resp = self
             .http
             .post(self.endpoint.url(path))
+            .timeout(self.timeout)
             .json(body)
             .send()
             .await?;
-        Self::parse_response(resp).await
+        self.parse_response(resp).await
     }
 
     async fn get_payload<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>> {
@@ -709,9 +757,12 @@ impl IrisApi {
         Ok(env.payload)
     }
 
-    async fn parse_response<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
+    async fn parse_response<T: DeserializeOwned>(&self, resp: reqwest::Response) -> Result<T> {
         let status = resp.status();
-        let text = resp.text().await?;
+        let url = resp.url().to_string();
+        let max_bytes = self.max_download_bytes.max(16 * 1024 * 1024);
+        let bytes = read_bounded_body(resp, max_bytes, &url).await?;
+        let text = String::from_utf8_lossy(&bytes);
         if !status.is_success() {
             let message = serde_json::from_str::<Value>(&text)
                 .ok()
@@ -721,17 +772,201 @@ impl IrisApi {
                         .and_then(|m| m.as_str())
                         .map(ToOwned::to_owned)
                 })
-                .unwrap_or_else(|| text.clone());
+                .unwrap_or_else(|| text.into_owned());
             return Err(Error::Api {
                 status: status.as_u16(),
                 message,
             });
         }
-        serde_json::from_str(&text).map_err(|e| {
+        serde_json::from_slice(&bytes).map_err(|e| {
             Error::Message(format!(
                 "failed to parse Iris JSON response ({e}): {}",
                 text.chars().take(240).collect::<String>()
             ))
         })
+    }
+}
+
+fn is_legacy_missing_query_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("missing query") || lower.contains("field 'query' is required")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_is_legacy_missing_query_error() {
+        assert!(is_legacy_missing_query_error("missing query"));
+        assert!(is_legacy_missing_query_error("Missing Query field"));
+        assert!(is_legacy_missing_query_error(
+            "kotlinx.serialization.MissingFieldException: Field 'query' is required"
+        ));
+        assert!(!is_legacy_missing_query_error("syntax error near SELECT"));
+    }
+
+    #[tokio::test]
+    async fn test_purge_chat_logs_validation_and_empty_query_bulk() {
+        let api = IrisApi::from_url("127.0.0.1:1").unwrap();
+        assert!(matches!(
+            api.purge_chat_logs(0.0).await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            api.purge_chat_logs(-5.0).await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            api.purge_chat_logs(f64::NAN).await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            api.purge_chat_logs(f64::INFINITY).await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            api.purge_chat_logs(f64::NEG_INFINITY).await,
+            Err(Error::InvalidInput(_))
+        ));
+
+        // Empty query_bulk short-circuits without making any network call.
+        let res = api.query_bulk(Vec::new()).await.unwrap();
+        assert!(res.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_with_timeout_preserves_custom_reqwest_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let has_header = req.contains("x-custom-iris-test: preserved");
+            let body =
+                json!({ "bot_name": if has_header { "custom-ok" } else { "lost" } }).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "x-custom-iris-test",
+            reqwest::header::HeaderValue::from_static("preserved"),
+        );
+        let custom = Client::builder().default_headers(headers).build().unwrap();
+        let api = IrisApi::with_client(IrisEndpoint::parse(&addr.to_string()).unwrap(), custom)
+            .with_timeout(Duration::from_secs(5))
+            .with_connect_timeout(Duration::from_secs(3));
+        assert_eq!(api.timeout(), Duration::from_secs(5));
+        assert_eq!(api.connect_timeout(), Duration::from_secs(3));
+
+        let cfg = api.get_config().await.unwrap();
+        assert_eq!(cfg.bot_name, "custom-ok");
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_media_input_file_size_cap_and_classic_image_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("photo.png");
+        tokio::fs::write(&img_path, vec![1u8; 64]).await.unwrap();
+
+        let api_small = IrisApi::from_url("127.0.0.1:1")
+            .unwrap()
+            .with_max_download_bytes(32);
+        let err = MediaInput::file(&img_path)
+            .resolve(&api_small, MediaKind::Image)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Media(_)));
+
+        let api_ok = IrisApi::from_url("127.0.0.1:1")
+            .unwrap()
+            .with_max_download_bytes(1024);
+        let resolved = MediaInput::file(&img_path)
+            .resolve(&api_ok, MediaKind::Image)
+            .await
+            .unwrap();
+        assert!(!resolved.explicit_metadata);
+        assert!(resolved.to_image_element().is_string());
+
+        let resolved_named = MediaInput::file(&img_path)
+            .with_name("explicit.png")
+            .resolve(&api_ok, MediaKind::Image)
+            .await
+            .unwrap();
+        assert!(resolved_named.explicit_metadata);
+        assert!(resolved_named.to_image_element().is_object());
+        assert_eq!(resolved_named.to_image_element()["name"], "explicit.png");
+    }
+
+    #[tokio::test]
+    async fn test_fetch_bytes_and_media_url_retry_on_503() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 2048];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let resp = if attempt == 0 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_string()
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 3\r\nConnection: close\r\n\r\nPNG".to_string()
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let api = IrisApi::from_url(&addr.to_string())
+            .unwrap()
+            .with_max_get_retries(2);
+        let url = format!("http://{addr}/pic.png");
+        let resolved = MediaInput::url(&url)
+            .resolve(&api, MediaKind::Image)
+            .await
+            .unwrap();
+        assert_eq!(resolved.bytes, b"PNG");
+        assert_eq!(resolved.kind, MediaKind::Image);
+        // Classic Iris compat: MediaInput::url without explicit with_name/with_mime emits plain b64 string.
+        assert!(!resolved.explicit_metadata);
+        assert!(resolved.to_image_element().is_string());
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_decrypt_checks_error_field() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = json!({ "error": "invalid base64 ciphertext" }).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let api = IrisApi::from_url(&addr.to_string()).unwrap();
+        let err = api.decrypt(31, "!!!", None).await.unwrap_err();
+        assert!(matches!(err, Error::Api { status: 200, .. }));
+        assert!(err.to_string().contains("invalid base64 ciphertext"));
+        srv.await.unwrap();
     }
 }

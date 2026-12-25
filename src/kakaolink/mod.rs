@@ -12,7 +12,7 @@ use std::time::Duration;
 use base64::Engine;
 use reqwest::Client;
 use reqwest::cookie::Jar;
-use reqwest::header::{HeaderMap, HeaderValue, REFERER, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -50,8 +50,10 @@ pub enum SearchRoomType {
     #[default]
     All,
     OpenMultiChat,
+    OpenDirectChat,
     MultiChat,
     DirectChat,
+    MemoChat,
 }
 
 impl SearchRoomType {
@@ -59,8 +61,10 @@ impl SearchRoomType {
         match self {
             Self::All => None,
             Self::OpenMultiChat => Some("OpenMultiChat"),
+            Self::OpenDirectChat => Some("OpenDirectChat"),
             Self::MultiChat => Some("MultiChat"),
             Self::DirectChat => Some("DirectChat"),
+            Self::MemoChat => Some("MemoChat"),
         }
     }
 }
@@ -148,7 +152,7 @@ pub struct KakaoLink {
 impl std::fmt::Debug for KakaoLink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KakaoLink")
-            .field("iris_url", &self.iris_api.endpoint().authority())
+            .field("iris_url", &self.iris_api.endpoint().http_base())
             .field("has_default_app_key", &self.default_app_key.is_some())
             .field("default_origin", &self.default_origin)
             .field("kakaotalk_version", &self.kakaotalk_version)
@@ -157,13 +161,12 @@ impl std::fmt::Debug for KakaoLink {
 }
 
 impl KakaoLink {
-    /// Create a new `KakaoLink` client targeting an Iris server.
-    pub fn new(
-        iris_url: &str,
+    /// Create a new `KakaoLink` client targeting an already-parsed [`IrisEndpoint`].
+    pub fn from_endpoint(
+        endpoint: IrisEndpoint,
         default_app_key: Option<String>,
         default_origin: Option<String>,
     ) -> Result<Self> {
-        let endpoint = IrisEndpoint::parse(iris_url)?;
         let kakaotalk_version = default_kakaotalk_version();
         let session = SessionState::fresh(&kakaotalk_version)?;
         Ok(Self {
@@ -173,6 +176,21 @@ impl KakaoLink {
             kakaotalk_version,
             session: Arc::new(Mutex::new(session)),
         })
+    }
+
+    /// Create a new `KakaoLink` client targeting an Iris server.
+    pub fn new(
+        iris_url: &str,
+        default_app_key: Option<String>,
+        default_origin: Option<String>,
+    ) -> Result<Self> {
+        let endpoint = IrisEndpoint::parse(iris_url)?;
+        Self::from_endpoint(endpoint, default_app_key, default_origin)
+    }
+
+    /// Access the normalized [`IrisEndpoint`] used for `/aot` requests.
+    pub fn endpoint(&self) -> &IrisEndpoint {
+        self.iris_api.endpoint()
     }
 
     /// Override the KakaoTalk Android client version sent in KakaoLink auth headers
@@ -263,6 +281,11 @@ impl KakaoLink {
 
         let res = client
             .post("https://sharer.kakao.com/picker/send")
+            .header(ORIGIN, HeaderValue::from_static("https://sharer.kakao.com"))
+            .header(
+                REFERER,
+                HeaderValue::from_static("https://sharer.kakao.com/picker/link"),
+            )
             .form(&[
                 ("app_key", app_key),
                 ("short_key", short_key),
@@ -273,11 +296,24 @@ impl KakaoLink {
             .send()
             .await?;
 
-        if res.status().as_u16() == 400 || !res.status().is_success() {
-            return Err(KakaoLinkError::SendFailed(format!(
-                "picker/send returned HTTP {}",
-                res.status()
+        let final_url = res.url().clone();
+        let status = res.status();
+        if final_url.path().starts_with("/login") || final_url.path().starts_with("/talk_tms_auth")
+        {
+            return Err(KakaoLinkError::Login(format!(
+                "picker/send redirected to authentication page: {}",
+                final_url.as_str()
             )));
+        }
+        if !status.is_success() {
+            let body = res.text().await.unwrap_or_default();
+            let snippet = truncate_snippet(&body, 240);
+            let msg = if snippet.is_empty() {
+                format!("picker/send returned HTTP {status}")
+            } else {
+                format!("picker/send returned HTTP {status}: {snippet}")
+            };
+            return Err(KakaoLinkError::SendFailed(msg));
         }
         Ok(())
     }
@@ -300,6 +336,11 @@ impl KakaoLink {
         let mut res = session
             .client
             .post("https://sharer.kakao.com/picker/link")
+            .header(ORIGIN, HeaderValue::from_static("https://sharer.kakao.com"))
+            .header(
+                REFERER,
+                HeaderValue::from_static("https://sharer.kakao.com/"),
+            )
             .form(&[
                 ("app_key", app_key),
                 ("ka", ka),
@@ -310,8 +351,8 @@ impl KakaoLink {
             .await?;
 
         if res.url().path().starts_with("/login") || matches!(res.status().as_u16(), 401 | 403) {
-            let continue_url = res
-                .url()
+            let login_url = res.url().clone();
+            let continue_url = login_url
                 .query_pairs()
                 .find(|(k, _)| k == "continue")
                 .map(|(_, v)| v.into_owned());
@@ -320,11 +361,21 @@ impl KakaoLink {
             logged_in_this_attempt = true;
 
             res = if let Some(next_url) = continue_url {
-                session.client.get(&next_url).send().await?
+                let safe_url = validate_kakao_continue_url(&next_url, &login_url)?;
+                let mut req = session.client.get(safe_url);
+                if let Ok(referer) = HeaderValue::from_str(login_url.as_str()) {
+                    req = req.header(REFERER, referer);
+                }
+                req.send().await?
             } else {
                 session
                     .client
                     .post("https://sharer.kakao.com/picker/link")
+                    .header(ORIGIN, HeaderValue::from_static("https://sharer.kakao.com"))
+                    .header(
+                        REFERER,
+                        HeaderValue::from_static("https://sharer.kakao.com/"),
+                    )
                     .form(&[
                         ("app_key", app_key),
                         ("ka", ka),
@@ -338,11 +389,24 @@ impl KakaoLink {
 
         if res.url().path().starts_with("/talk_tms_auth/service") {
             tracing::info!("KakaoLink: solving additional 2FA verification");
+            let tfa_url = res.url().clone();
+            if !res.status().is_success() {
+                let status = res.status();
+                let body = res.text().await.unwrap_or_default();
+                let snippet = truncate_snippet(&body, 240);
+                return Err(KakaoLinkError::TwoFactorAuth(format!(
+                    "2FA page returned HTTP {status}: {snippet}"
+                )));
+            }
             let tfa_html = res.text().await?;
             let continue_url = self
-                .solve_two_factor_auth(&session.client, &tfa_html)
+                .solve_two_factor_auth(&session.client, &tfa_url, &tfa_html)
                 .await?;
-            res = session.client.get(&continue_url).send().await?;
+            let mut req = session.client.get(continue_url);
+            if let Ok(referer) = HeaderValue::from_str(tfa_url.as_str()) {
+                req = req.header(REFERER, referer);
+            }
+            res = req.send().await?;
         }
 
         let html = res.text().await?;
@@ -354,6 +418,11 @@ impl KakaoLink {
                 let mut retry_res = session
                     .client
                     .post("https://sharer.kakao.com/picker/link")
+                    .header(ORIGIN, HeaderValue::from_static("https://sharer.kakao.com"))
+                    .header(
+                        REFERER,
+                        HeaderValue::from_static("https://sharer.kakao.com/"),
+                    )
                     .form(&[
                         ("app_key", app_key),
                         ("ka", ka),
@@ -363,11 +432,24 @@ impl KakaoLink {
                     .send()
                     .await?;
                 if retry_res.url().path().starts_with("/talk_tms_auth/service") {
+                    let tfa_url = retry_res.url().clone();
+                    if !retry_res.status().is_success() {
+                        let status = retry_res.status();
+                        let body = retry_res.text().await.unwrap_or_default();
+                        let snippet = truncate_snippet(&body, 240);
+                        return Err(KakaoLinkError::TwoFactorAuth(format!(
+                            "2FA page returned HTTP {status}: {snippet}"
+                        )));
+                    }
                     let tfa_html = retry_res.text().await?;
                     let continue_url = self
-                        .solve_two_factor_auth(&session.client, &tfa_html)
+                        .solve_two_factor_auth(&session.client, &tfa_url, &tfa_html)
                         .await?;
-                    retry_res = session.client.get(&continue_url).send().await?;
+                    let mut req = session.client.get(continue_url);
+                    if let Ok(referer) = HeaderValue::from_str(tfa_url.as_str()) {
+                        req = req.header(REFERER, referer);
+                    }
+                    retry_res = req.send().await?;
                 }
                 let retry_html = retry_res.text().await?;
                 parse_server_data(&retry_html)
@@ -394,7 +476,9 @@ impl KakaoLink {
         self.submit_tgt_token(&session.client, &tgt_token).await?;
 
         if !self.check_authorized(&session.client).await? {
-            tracing::warn!("KakaoLink: users/me check did not return VALID after TGT submission");
+            return Err(KakaoLinkError::Login(
+                "users/me check did not return VALID after TGT submission".into(),
+            ));
         }
         Ok(())
     }
@@ -402,49 +486,61 @@ impl KakaoLink {
     async fn solve_two_factor_auth(
         &self,
         client: &Client,
+        tfa_url: &url::Url,
         tfa_html: &str,
-    ) -> std::result::Result<String, KakaoLinkError> {
-        let next_data_str = extract_between(
-            tfa_html,
-            r#"<script id="__NEXT_DATA__" type="application/json">"#,
-            "</script>",
-        )
-        .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing __NEXT_DATA__ script".into()))?;
+    ) -> std::result::Result<url::Url, KakaoLinkError> {
+        let tfa = parse_tfa_next_data(tfa_html)?;
+        let validated_continue = validate_kakao_continue_url(&tfa.continue_url, tfa_url)?;
 
-        let props: Value = serde_json::from_str(next_data_str.trim())
-            .map_err(|e| KakaoLinkError::TwoFactorAuth(e.to_string()))?;
+        self.confirm_token(client, &tfa.token).await?;
 
-        let page_ctx = &props["props"]["pageProps"]["pageContext"];
-        let token = page_ctx["context"]["token"]
-            .as_str()
-            .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing 2FA token".into()))?;
-        let continue_url = page_ctx["context"]["continueUrl"]
-            .as_str()
-            .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing 2FA continueUrl".into()))?
-            .to_owned();
-        let csrf = page_ctx["commonContext"]["_csrf"]
-            .as_str()
-            .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing 2FA _csrf".into()))?;
+        const MAX_POLL_ATTEMPTS: usize = 3;
+        let referer = HeaderValue::from_str(tfa_url.as_str())
+            .unwrap_or_else(|_| HeaderValue::from_static("https://accounts.kakao.com/"));
+        let mut last_err = None;
 
-        self.confirm_token(client, token).await?;
+        for attempt in 0..MAX_POLL_ATTEMPTS {
+            let res = client
+                .post("https://accounts.kakao.com/api/v2/talk_tms_auth/poll_from_service.json")
+                .header(
+                    ORIGIN,
+                    HeaderValue::from_static("https://accounts.kakao.com"),
+                )
+                .header(REFERER, referer.clone())
+                .json(&json!({
+                    "_csrf": tfa.csrf,
+                    "token": tfa.token,
+                }))
+                .send()
+                .await?;
 
-        let res = client
-            .post("https://accounts.kakao.com/api/v2/talk_tms_auth/poll_from_service.json")
-            .json(&json!({
-                "_csrf": csrf,
-                "token": token,
-            }))
-            .send()
-            .await?;
+            let status = res.status();
+            if !status.is_success() {
+                let body = res.text().await.unwrap_or_default();
+                let snippet = truncate_snippet(&body, 240);
+                last_err = Some(if snippet.is_empty() {
+                    format!("poll_from_service returned HTTP {status}")
+                } else {
+                    format!("poll_from_service returned HTTP {status}: {snippet}")
+                });
+            } else {
+                let body: Value = res.json().await?;
+                if body.get("status").and_then(Value::as_i64) == Some(0) {
+                    return Ok(validated_continue);
+                }
+                last_err = Some(format!(
+                    "poll_from_service returned unexpected status: {body}"
+                ));
+            }
 
-        let body: Value = res.json().await?;
-        if body.get("status").and_then(Value::as_i64) != Some(0) {
-            return Err(KakaoLinkError::TwoFactorAuth(format!(
-                "poll_from_service returned unexpected status: {body}"
-            )));
+            if attempt + 1 < MAX_POLL_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
         }
 
-        Ok(continue_url)
+        Err(KakaoLinkError::TwoFactorAuth(
+            last_err.unwrap_or_else(|| "poll_from_service failed".into()),
+        ))
     }
 
     async fn confirm_token(
@@ -455,6 +551,10 @@ impl KakaoLink {
         let sdk = ANDROID_SDK_VER.to_string();
         let res = client
             .get("https://auth.kakao.com/fa/main.html")
+            .header(
+                REFERER,
+                HeaderValue::from_static("https://accounts.kakao.com/"),
+            )
             .query(&[
                 ("os", "android"),
                 ("country_iso", "KR"),
@@ -469,37 +569,52 @@ impl KakaoLink {
             .send()
             .await?;
 
-        let html = res.text().await?;
-        let csrf = extract_between(&html, r#"<meta name="csrf-token" content=""#, "\"")
-            .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing csrf-token meta tag".into()))?
-            .trim();
-        let options_raw = extract_between(&html, "var options =", "new PageBuilder()")
-            .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing options JSON block".into()))?
-            .trim_matches(|c: char| c.is_whitespace() || c == ';');
+        let main_url = res.url().clone();
+        let status = res.status();
+        if !status.is_success() {
+            let body = res.text().await.unwrap_or_default();
+            let snippet = truncate_snippet(&body, 240);
+            let msg = if snippet.is_empty() {
+                format!("fa/main.html returned HTTP {status}")
+            } else {
+                format!("fa/main.html returned HTTP {status}: {snippet}")
+            };
+            return Err(KakaoLinkError::TwoFactorAuth(msg));
+        }
 
-        let options: Value = serde_json::from_str(options_raw)
-            .map_err(|e| KakaoLinkError::TwoFactorAuth(e.to_string()))?;
-        let client_id = options["client_id"]
-            .as_str()
-            .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing client_id".into()))?;
-        let additional_auth_token = options["additionalAuthToken"]
-            .as_str()
-            .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing additionalAuthToken".into()))?;
+        let html = res.text().await?;
+        let confirm_data = parse_confirm_page(&html)?;
+        let confirm_referer = HeaderValue::from_str(main_url.as_str())
+            .unwrap_or_else(|_| HeaderValue::from_static("https://auth.kakao.com/fa/main.html"));
 
         let confirm_res = client
             .post("https://auth.kakao.com/talk_tms_auth/confirm_token.json")
+            .header(ORIGIN, HeaderValue::from_static("https://auth.kakao.com"))
+            .header(REFERER, confirm_referer)
             .form(&[
-                ("client_id", client_id),
+                ("client_id", confirm_data.client_id.as_str()),
                 ("lang", "ko"),
                 ("os", "android"),
                 ("v", self.kakaotalk_version.as_str()),
                 ("webview_v", "2"),
-                ("token", additional_auth_token),
+                ("token", confirm_data.additional_auth_token.as_str()),
                 ("talk_tms_auth_type", "from_service"),
-                ("authenticity_token", csrf),
+                ("authenticity_token", confirm_data.csrf.as_str()),
             ])
             .send()
             .await?;
+
+        let confirm_status = confirm_res.status();
+        if !confirm_status.is_success() {
+            let body = confirm_res.text().await.unwrap_or_default();
+            let snippet = truncate_snippet(&body, 240);
+            let msg = if snippet.is_empty() {
+                format!("confirm_token returned HTTP {confirm_status}")
+            } else {
+                format!("confirm_token returned HTTP {confirm_status}: {snippet}")
+            };
+            return Err(KakaoLinkError::TwoFactorAuth(msg));
+        }
 
         let confirm_json: Value = confirm_res.json().await?;
         if confirm_json.get("status").and_then(Value::as_i64) != Some(0) {
@@ -561,6 +676,18 @@ impl KakaoLink {
             .send()
             .await?;
 
+        let status = res.status();
+        if !status.is_success() {
+            let body = res.text().await.unwrap_or_default();
+            let snippet = truncate_snippet(&body, 240);
+            let msg = if snippet.is_empty() {
+                format!("TGT endpoint returned HTTP {status}")
+            } else {
+                format!("TGT endpoint returned HTTP {status}: {snippet}")
+            };
+            return Err(KakaoLinkError::Login(msg));
+        }
+
         let body: Value = res.json().await?;
         if body.get("code").and_then(Value::as_i64) != Some(0) {
             return Err(KakaoLinkError::Login(format!(
@@ -603,13 +730,10 @@ impl IrisLink {
         origin: impl Into<String>,
     ) -> Result<Self> {
         let endpoint = IrisEndpoint::parse(iris_url)?;
-        let client = KakaoLink::new(
-            endpoint.authority(),
-            Some(app_key.into()),
-            Some(origin.into()),
-        )?;
+        let authority = endpoint.authority().to_owned();
+        let client = KakaoLink::from_endpoint(endpoint, Some(app_key.into()), Some(origin.into()))?;
         Ok(Self {
-            iris_url: endpoint.authority().to_owned(),
+            iris_url: authority,
             client,
         })
     }
@@ -623,6 +747,11 @@ impl IrisLink {
     /// Iris endpoint authority (`host:port`).
     pub fn iris_url(&self) -> &str {
         &self.iris_url
+    }
+
+    /// Access the full normalized [`IrisEndpoint`] (preserving scheme and base path).
+    pub fn endpoint(&self) -> &IrisEndpoint {
+        self.client.endpoint()
     }
 
     /// Pre-initialize Kakao account login session.
@@ -723,6 +852,145 @@ pub(crate) fn extract_between<'a>(haystack: &'a str, start: &str, end: &str) -> 
     Some(after_start.split_once(end)?.0)
 }
 
+fn truncate_snippet(body: &str, max_chars: usize) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed.chars().take(max_chars).collect()
+}
+
+/// Validate a Kakao redirect/continue URL before sending authenticated session cookies to it.
+///
+/// Resolves relative `/...` paths safely against `base_url` and enforces `https://` with
+/// host `kakao.com` or `*.kakao.com` (preventing open-redirect cookie leaks).
+pub(crate) fn validate_kakao_continue_url(
+    raw: &str,
+    base_url: &url::Url,
+) -> std::result::Result<url::Url, KakaoLinkError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(KakaoLinkError::Login("empty continue URL".into()));
+    }
+
+    let resolved = if trimmed.starts_with('/') {
+        base_url.join(trimmed).map_err(|e| {
+            KakaoLinkError::Login(format!("invalid relative continue URL '{trimmed}': {e}"))
+        })?
+    } else {
+        url::Url::parse(trimmed)
+            .map_err(|e| KakaoLinkError::Login(format!("invalid continue URL '{trimmed}': {e}")))?
+    };
+
+    if resolved.scheme() != "https" {
+        return Err(KakaoLinkError::Login(format!(
+            "refusing non-HTTPS continue URL: {}",
+            resolved.as_str()
+        )));
+    }
+    if !resolved.username().is_empty() || resolved.password().is_some() {
+        return Err(KakaoLinkError::Login(format!(
+            "refusing continue URL with embedded credentials: {}",
+            resolved.as_str()
+        )));
+    }
+
+    let host = resolved
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_default();
+    if host != "kakao.com" && !host.ends_with(".kakao.com") {
+        return Err(KakaoLinkError::Login(format!(
+            "refusing untrusted continue URL host '{host}'"
+        )));
+    }
+
+    Ok(resolved)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TfaNextData {
+    pub token: String,
+    pub continue_url: String,
+    pub csrf: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfirmPageData {
+    pub csrf: String,
+    pub client_id: String,
+    pub additional_auth_token: String,
+}
+
+pub(crate) fn parse_tfa_next_data(
+    tfa_html: &str,
+) -> std::result::Result<TfaNextData, KakaoLinkError> {
+    let next_data_str = extract_between(
+        tfa_html,
+        r#"<script id="__NEXT_DATA__" type="application/json">"#,
+        "</script>",
+    )
+    .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing __NEXT_DATA__ script".into()))?;
+
+    let props: Value = serde_json::from_str(next_data_str.trim())
+        .map_err(|e| KakaoLinkError::TwoFactorAuth(e.to_string()))?;
+
+    let page_ctx = &props["props"]["pageProps"]["pageContext"];
+    let token = page_ctx["context"]["token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing 2FA token".into()))?
+        .to_owned();
+    let continue_url = page_ctx["context"]["continueUrl"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing 2FA continueUrl".into()))?
+        .to_owned();
+    let csrf = page_ctx["commonContext"]["_csrf"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing 2FA _csrf".into()))?
+        .to_owned();
+
+    Ok(TfaNextData {
+        token,
+        continue_url,
+        csrf,
+    })
+}
+
+pub(crate) fn parse_confirm_page(
+    html: &str,
+) -> std::result::Result<ConfirmPageData, KakaoLinkError> {
+    let csrf = extract_between(html, r#"<meta name="csrf-token" content=""#, "\"")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing csrf-token meta tag".into()))?
+        .to_owned();
+    let options_raw = extract_between(html, "var options =", "new PageBuilder()")
+        .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing options JSON block".into()))?
+        .trim_matches(|c: char| c.is_whitespace() || c == ';');
+
+    let options: Value = serde_json::from_str(options_raw)
+        .map_err(|e| KakaoLinkError::TwoFactorAuth(e.to_string()))?;
+    let client_id = options["client_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing client_id".into()))?
+        .to_owned();
+    let additional_auth_token = options["additionalAuthToken"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| KakaoLinkError::TwoFactorAuth("missing additionalAuthToken".into()))?
+        .to_owned();
+
+    Ok(ConfirmPageData {
+        csrf,
+        client_id,
+        additional_auth_token,
+    })
+}
+
 pub(crate) fn parse_server_data(html: &str) -> std::result::Result<Value, KakaoLinkError> {
     let b64 = extract_between(html, r#"window.serverData = ""#, "\"")
         .ok_or_else(|| KakaoLinkError::Parse("missing window.serverData in picker HTML".into()))?
@@ -731,6 +999,7 @@ pub(crate) fn parse_server_data(html: &str) -> std::result::Result<Value, KakaoL
 
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(b64)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64))
         .map_err(|e| KakaoLinkError::Parse(format!("invalid serverData base64: {e}")))?;
 
     let root: Value = serde_json::from_slice(&decoded)?;
@@ -746,6 +1015,10 @@ pub(crate) fn search_picker_receiver(
     search_from: SearchFrom,
     search_room_type: SearchRoomType,
 ) -> std::result::Result<Value, KakaoLinkError> {
+    if receiver_name.trim().is_empty() {
+        return Err(KakaoLinkError::ReceiverNotFound(receiver_name.to_owned()));
+    }
+
     let mut candidates: Vec<&Value> = Vec::new();
     if matches!(search_from, SearchFrom::All | SearchFrom::Chatrooms)
         && let Some(chats) = picker_data.get("chats").and_then(Value::as_array)
@@ -870,5 +1143,195 @@ mod tests {
             search_picker_receiver("없는방", &data, true, SearchFrom::All, SearchRoomType::All),
             Err(KakaoLinkError::ReceiverNotFound(_))
         ));
+    }
+
+    #[test]
+    fn test_parse_server_data_accepts_standard_base64() {
+        let payload = json!({
+            "data": {
+                "checksum": ">>>???chk",
+                "csrfToken": "csrf>>>???",
+                "shortKey": "sk"
+            }
+        });
+        let b64 = base64::engine::general_purpose::STANDARD_NO_PAD
+            .encode(serde_json::to_vec(&payload).unwrap());
+        assert!(
+            b64.contains('+') && b64.contains('/'),
+            "expected standard base64 with + and /, got {b64}"
+        );
+        let html = format!(r#"<script>window.serverData = "{b64}=="</script>"#);
+
+        let data = parse_server_data(&html).unwrap();
+        assert_eq!(data["shortKey"], "sk");
+        assert_eq!(data["checksum"], ">>>???chk");
+    }
+
+    #[test]
+    fn test_search_picker_receiver_rejects_empty_and_supports_new_room_types() {
+        let data = json!({
+            "chats": [
+                { "title": "1:1 오픈챗", "chat_room_type": "OpenDirectChat", "id": 10 },
+                { "title": "나와의 채팅", "chat_room_type": "MemoChat", "id": 11 }
+            ]
+        });
+
+        assert!(matches!(
+            search_picker_receiver("", &data, false, SearchFrom::All, SearchRoomType::All),
+            Err(KakaoLinkError::ReceiverNotFound(_))
+        ));
+        assert!(matches!(
+            search_picker_receiver(
+                "   \t\n",
+                &data,
+                false,
+                SearchFrom::All,
+                SearchRoomType::All
+            ),
+            Err(KakaoLinkError::ReceiverNotFound(_))
+        ));
+
+        let od = search_picker_receiver(
+            "1:1 오픈챗",
+            &data,
+            true,
+            SearchFrom::Chatrooms,
+            SearchRoomType::OpenDirectChat,
+        )
+        .unwrap();
+        assert_eq!(od["id"], 10);
+
+        let memo = search_picker_receiver(
+            "나와의 채팅",
+            &data,
+            true,
+            SearchFrom::Chatrooms,
+            SearchRoomType::MemoChat,
+        )
+        .unwrap();
+        assert_eq!(memo["id"], 11);
+    }
+
+    #[test]
+    fn test_validate_kakao_continue_url() {
+        let base = url::Url::parse("https://accounts.kakao.com/login").unwrap();
+
+        let ok_sub =
+            validate_kakao_continue_url("https://sharer.kakao.com/picker/link?a=1", &base).unwrap();
+        assert_eq!(ok_sub.as_str(), "https://sharer.kakao.com/picker/link?a=1");
+
+        let ok_root = validate_kakao_continue_url("https://kakao.com/home", &base).unwrap();
+        assert_eq!(ok_root.as_str(), "https://kakao.com/home");
+
+        let ok_rel = validate_kakao_continue_url("/talk_tms_auth/service?k=v", &base).unwrap();
+        assert_eq!(
+            ok_rel.as_str(),
+            "https://accounts.kakao.com/talk_tms_auth/service?k=v"
+        );
+
+        // Reject evil hosts, downgrade to HTTP, protocol-relative evil host, and credentials
+        assert!(validate_kakao_continue_url("https://evil.com/phish", &base).is_err());
+        assert!(validate_kakao_continue_url("https://evil-kakao.com/phish", &base).is_err());
+        assert!(validate_kakao_continue_url("https://kakao.com.evil.com/phish", &base).is_err());
+        assert!(validate_kakao_continue_url("//evil.com/steal", &base).is_err());
+        assert!(validate_kakao_continue_url("http://sharer.kakao.com/picker/link", &base).is_err());
+        assert!(
+            validate_kakao_continue_url("https://sharer.kakao.com@evil.com/picker", &base).is_err()
+        );
+        assert!(validate_kakao_continue_url("   ", &base).is_err());
+    }
+
+    #[test]
+    fn test_iris_link_new_preserves_https_default_port_and_base_path() {
+        let link1 = IrisLink::new("https://iris.example.com", "appkey", "https://origin.test")
+            .expect("default-port HTTPS URL must succeed");
+        assert!(link1.endpoint().is_secure());
+        assert_eq!(link1.endpoint().http_base(), "https://iris.example.com");
+        assert_eq!(link1.iris_url(), "iris.example.com");
+
+        let link2 = IrisLink::new(
+            "https://iris.example.com:8443/sub",
+            "appkey",
+            "https://origin.test",
+        )
+        .expect("HTTPS URL with custom port and subpath must succeed");
+        assert!(link2.endpoint().is_secure());
+        assert_eq!(
+            link2.endpoint().http_base(),
+            "https://iris.example.com:8443/sub"
+        );
+        assert_eq!(
+            link2.endpoint().url("/aot"),
+            "https://iris.example.com:8443/sub/aot"
+        );
+    }
+
+    #[test]
+    fn test_tfa_html_parsing_helpers() {
+        let tfa_html = r#"
+            <html><head></head><body>
+            <script id="__NEXT_DATA__" type="application/json">
+            {
+              "props": {
+                "pageProps": {
+                  "pageContext": {
+                    "context": {
+                      "token": "tfa-tok-123",
+                      "continueUrl": "https://sharer.kakao.com/picker/link?done=1"
+                    },
+                    "commonContext": {
+                      "_csrf": "csrf-xyz"
+                    }
+                  }
+                }
+              }
+            }
+            </script>
+            </body></html>
+        "#;
+        let parsed = parse_tfa_next_data(tfa_html).unwrap();
+        assert_eq!(
+            parsed,
+            TfaNextData {
+                token: "tfa-tok-123".into(),
+                continue_url: "https://sharer.kakao.com/picker/link?done=1".into(),
+                csrf: "csrf-xyz".into(),
+            }
+        );
+        assert!(matches!(
+            parse_tfa_next_data("<html>no script</html>"),
+            Err(KakaoLinkError::TwoFactorAuth(_))
+        ));
+
+        let confirm_html = r#"
+            <html>
+            <head><meta name="csrf-token" content=" meta-csrf-999 " /></head>
+            <body>
+            <script>
+              var options = {"client_id":"cid-1","additionalAuthToken":"aat-777"};
+              new PageBuilder().run();
+            </script>
+            </body>
+            </html>
+        "#;
+        let confirm = parse_confirm_page(confirm_html).unwrap();
+        assert_eq!(
+            confirm,
+            ConfirmPageData {
+                csrf: "meta-csrf-999".into(),
+                client_id: "cid-1".into(),
+                additional_auth_token: "aat-777".into(),
+            }
+        );
+        assert!(matches!(
+            parse_confirm_page("<html>missing meta</html>"),
+            Err(KakaoLinkError::TwoFactorAuth(_))
+        ));
+
+        assert!(
+            KakaoLinkError::MissingConfig
+                .to_string()
+                .contains("iris-rs kakaolink config <app_key> <origin>")
+        );
     }
 }

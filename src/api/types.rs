@@ -15,7 +15,7 @@ use crate::models::RawIrisEvent;
 /// Standard Iris success/message response envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub success: bool,
     #[serde(default)]
     pub message: Option<String>,
@@ -36,23 +36,23 @@ pub struct PayloadEnvelope<T> {
 /// Iris daemon configuration returned by `GET /config`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IrisConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub bot_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u16_or_string_default")]
     pub bot_http_port: u16,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub web_server_endpoint: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i64_or_string_default")]
     pub db_polling_rate: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i64_or_string_default")]
     pub message_send_rate: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i64_or_string_default")]
     pub bot_id: i64,
     #[serde(default)]
     pub broadcast_types: Option<Vec<String>>,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_null_true")]
     pub include_system_events: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub enable_extension: bool,
 }
 
@@ -81,8 +81,9 @@ impl AotToken {
 /// Wrapper returned by `GET /aot`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AotResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub success: bool,
+    #[serde(default)]
     pub aot: Option<AotToken>,
 }
 
@@ -110,7 +111,7 @@ impl SqlQuery {
 /// Response from `POST /query` (single query).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub data: Vec<QueryRow>,
     #[serde(default)]
     pub error: Option<String>,
@@ -119,7 +120,7 @@ pub struct QueryResponse {
 /// Response from `POST /query` (bulk `queries` request).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BulkQueryResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub data: Vec<Vec<QueryRow>>,
     #[serde(default)]
     pub error: Option<String>,
@@ -128,16 +129,20 @@ pub struct BulkQueryResponse {
 /// Response from `POST /decrypt`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecryptResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
     pub plain_text: String,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// Room entry returned by `GET /rooms`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomSummary {
+    #[serde(deserialize_with = "de_string_or_number")]
     pub id: String,
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub updated_at: Option<String>,
 }
 
@@ -151,7 +156,7 @@ impl RoomSummary {
 /// Response from `GET /rooms`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RoomListResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub rooms: Vec<RoomSummary>,
 }
 
@@ -180,11 +185,11 @@ pub struct RoomMember {
 /// Reaction entry returned by `GET /reactions/{logId}` or inside `extension.reactions`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Reaction {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i64_or_string")]
     pub id: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub emotion_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i64_or_string_default")]
     pub count: i64,
     #[serde(default)]
     pub label: Option<String>,
@@ -258,11 +263,11 @@ impl RoomMessagesQuery {
 /// Paginated message response from `GET /chat/{roomId}/messages`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessagePage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub items: Vec<RawIrisEvent>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub next_cursor: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub has_more: bool,
 }
 
@@ -276,15 +281,15 @@ impl MessagePage {
 /// Deleted message recovery response from `GET /chat/{id}/deleted`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeletedRecovery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub deleted: bool,
     #[serde(default)]
     pub who: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub log_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub marker_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub original_exists: bool,
     #[serde(default)]
     pub original: Option<RawIrisEvent>,
@@ -293,7 +298,9 @@ pub struct DeletedRecovery {
 /// Result of `DELETE /chat/logs?days=...`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PurgeLogsResult {
+    #[serde(default, deserialize_with = "de_i64_or_string_default")]
     pub deleted: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub cutoff_days: f64,
 }
 
@@ -368,12 +375,13 @@ impl SearchRequest {
 pub struct SearchHit {
     #[serde(deserialize_with = "de_i64_or_string")]
     pub id: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub preview: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub chat_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub user_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub created_at: Option<String>,
     #[serde(default)]
     pub type_name: Option<String>,
@@ -386,7 +394,7 @@ pub struct SearchHit {
 /// Response from `POST /search`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub hits: Vec<SearchHit>,
     #[serde(default)]
     pub error: Option<String>,
@@ -395,7 +403,7 @@ pub struct SearchResponse {
 /// SQLCipher diagnostic block inside `GET /process-status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SqlCipherStatus {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub loaded: bool,
     #[serde(default)]
     pub path: Option<String>,
@@ -412,13 +420,17 @@ pub struct SqlCipherStatus {
 /// Runtime log entry inside `GET /process-status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeLogEntry {
-    #[serde(rename = "timeMs", default)]
+    #[serde(
+        rename = "timeMs",
+        default,
+        deserialize_with = "de_i64_or_string_default"
+    )]
     pub time_ms: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub level: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub source: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub message: String,
 }
 
@@ -427,29 +439,29 @@ pub struct RuntimeLogEntry {
 pub struct ProcessStatus {
     #[serde(default)]
     pub server_running: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_u16_or_string")]
     pub port: Option<u16>,
     #[serde(default)]
     pub db_observing: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i64_or_string")]
     pub bot_id: Option<i64>,
     #[serde(default)]
     pub bot_id_resolved: Option<bool>,
     #[serde(default)]
     pub bot_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_u16_or_string")]
     pub bot_http_port: Option<u16>,
     #[serde(default)]
     pub web_server_endpoint: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i64_or_string")]
     pub db_polling_rate: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i64_or_string")]
     pub message_send_rate: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_i64_or_string")]
     pub uptime_ms: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub logs: Vec<RuntimeLogEntry>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub last_logs: Vec<QueryRow>,
     #[serde(default)]
     pub sqlcipher: Option<SqlCipherStatus>,
@@ -460,11 +472,15 @@ pub struct ProcessStatus {
 /// Response from `GET /dashboard/status`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DashboardStatus {
-    #[serde(rename = "isObserving", default)]
+    #[serde(rename = "isObserving", default, deserialize_with = "de_null_default")]
     pub is_observing: bool,
-    #[serde(rename = "statusMessage", default)]
+    #[serde(
+        rename = "statusMessage",
+        default,
+        deserialize_with = "de_null_default"
+    )]
     pub status_message: String,
-    #[serde(rename = "lastLogs", default)]
+    #[serde(rename = "lastLogs", default, deserialize_with = "de_null_default")]
     pub last_logs: Vec<QueryRow>,
 }
 
@@ -623,29 +639,49 @@ impl MediaInput {
     /// Resolve bytes, filename, MIME, and kind asynchronously.
     pub(crate) async fn resolve(
         self,
-        http: &reqwest::Client,
+        api: &crate::api::IrisApi,
         default_kind: MediaKind,
-        max_download_bytes: usize,
     ) -> Result<ResolvedMedia> {
+        let max_download_bytes = api.max_download_bytes();
         match self {
             Self::Bytes {
                 bytes,
                 name,
                 mime,
                 kind,
-            } => Ok(ResolvedMedia {
-                bytes,
-                name,
-                mime,
-                kind,
-            }),
+            } => {
+                let explicit_metadata = name.is_some() || mime.is_some();
+                Ok(ResolvedMedia {
+                    bytes,
+                    name,
+                    mime,
+                    kind,
+                    explicit_metadata,
+                })
+            }
             Self::File {
                 path,
                 name,
                 mime,
                 kind,
             } => {
+                let explicit_metadata = name.is_some() || mime.is_some();
+                let meta = tokio::fs::metadata(&path).await?;
+                if meta.len() > max_download_bytes as u64 {
+                    return Err(Error::Media(format!(
+                        "file '{}' exceeds max size limit ({} > {max_download_bytes} bytes)",
+                        path.display(),
+                        meta.len()
+                    )));
+                }
                 let bytes = tokio::fs::read(&path).await?;
+                if bytes.len() > max_download_bytes {
+                    return Err(Error::Media(format!(
+                        "file '{}' exceeded max size limit ({} > {max_download_bytes} bytes)",
+                        path.display(),
+                        bytes.len()
+                    )));
+                }
                 let derived_name = name.or_else(|| {
                     path.file_name()
                         .and_then(|n| n.to_str())
@@ -659,6 +695,7 @@ impl MediaInput {
                     name: derived_name,
                     mime,
                     kind: resolved_kind,
+                    explicit_metadata,
                 })
             }
             Self::Url {
@@ -667,7 +704,8 @@ impl MediaInput {
                 mime,
                 kind,
             } => {
-                let resp = http.get(&url).send().await?;
+                let explicit_metadata = name.is_some() || mime.is_some();
+                let resp = api.send_get_response_with_retry(&url, &[]).await?;
                 if !resp.status().is_success() {
                     return Err(Error::Media(format!(
                         "failed to download media from '{url}': HTTP {}",
@@ -698,6 +736,7 @@ impl MediaInput {
                     name: derived_name,
                     mime: content_type,
                     kind: resolved_kind,
+                    explicit_metadata,
                 })
             }
         }
@@ -764,12 +803,13 @@ pub(crate) struct ResolvedMedia {
     pub name: Option<String>,
     pub mime: Option<String>,
     pub kind: MediaKind,
+    pub explicit_metadata: bool,
 }
 
 impl ResolvedMedia {
     pub fn to_image_element(&self) -> Value {
         let b64 = base64::engine::general_purpose::STANDARD.encode(&self.bytes);
-        if self.name.is_none() && self.mime.is_none() {
+        if !self.explicit_metadata || (self.name.is_none() && self.mime.is_none()) {
             // Backward-compatible with classic Iris servers.
             Value::String(b64)
         } else {
@@ -818,8 +858,11 @@ fn infer_kind_from_mime(mime: &str) -> Option<MediaKind> {
 }
 
 fn infer_kind_from_name(name: &str) -> Option<MediaKind> {
-    let ext = name.rsplit('.').next()?.to_ascii_lowercase();
-    match ext.as_str() {
+    let (stem, ext) = name.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        return None;
+    }
+    match ext.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "avif" => {
             Some(MediaKind::Image)
         }
@@ -833,6 +876,22 @@ fn infer_kind_from_name(name: &str) -> Option<MediaKind> {
     }
 }
 
+/// Deserialize a field that may be explicitly `null` in JSON by falling back to `T::default()`.
+pub(crate) fn de_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn de_null_true<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
 /// Deserialize an `i64` that may arrive on the wire as either a JSON number or a string.
 pub(crate) fn de_i64_or_string<'de, D>(deserializer: D) -> std::result::Result<i64, D::Error>
 where
@@ -840,6 +899,97 @@ where
 {
     let val = Value::deserialize(deserializer)?;
     json_as_i64(&val).ok_or_else(|| serde::de::Error::custom(format!("expected i64, got {val}")))
+}
+
+/// Deserialize an `Option<i64>` from `null`, integer, or numeric string.
+pub(crate) fn de_opt_i64_or_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => json_as_i64(&v)
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom(format!("expected i64 or null, got {v}"))),
+    }
+}
+
+/// Deserialize an `i64` from `null` (defaults to `0`), integer, or numeric string.
+pub(crate) fn de_i64_or_string_default<'de, D>(
+    deserializer: D,
+) -> std::result::Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok(0),
+        Some(v) => json_as_i64(&v)
+            .ok_or_else(|| serde::de::Error::custom(format!("expected i64 or null, got {v}"))),
+    }
+}
+
+fn de_u16_or_string_default<'de, D>(deserializer: D) -> std::result::Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok(0),
+        Some(v) => json_as_i64(&v)
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| serde::de::Error::custom(format!("expected u16 or null, got {v}"))),
+    }
+}
+
+fn de_opt_u16_or_string<'de, D>(deserializer: D) -> std::result::Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => json_as_i64(&v)
+            .and_then(|n| u16::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom(format!("expected u16 or null, got {v}"))),
+    }
+}
+
+/// Deserialize a `String` that may arrive on the wire as either a JSON string or number.
+pub(crate) fn de_string_or_number<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::String(s) => Ok(s),
+        Value::Number(n) => Ok(n.to_string()),
+        other => Err(serde::de::Error::custom(format!(
+            "expected string or number, got {other}"
+        ))),
+    }
+}
+
+/// Deserialize an `Option<String>` from `null`, string, or number.
+pub(crate) fn de_opt_string_or_number<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected string, number, or null, got {other}"
+        ))),
+    }
 }
 
 /// Extract an `i64` from either a JSON integer or numeric string.
@@ -852,4 +1002,152 @@ pub(crate) fn json_as_i64(val: &Value) -> Option<i64> {
 /// Extract an `i32` from either a JSON integer or numeric string.
 pub(crate) fn json_as_i32(val: &Value) -> Option<i32> {
     json_as_i64(val).and_then(|n| i32::try_from(n).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_infer_kind_from_name_extensionless_and_dotted() {
+        assert_eq!(infer_kind_from_name("README"), None);
+        assert_eq!(infer_kind_from_name("png"), None);
+        assert_eq!(infer_kind_from_name("mp4"), None);
+        assert_eq!(infer_kind_from_name(".png"), None);
+        assert_eq!(infer_kind_from_name("file."), None);
+        assert_eq!(infer_kind_from_name("photo.PNG"), Some(MediaKind::Image));
+        assert_eq!(infer_kind_from_name("clip.mp4"), Some(MediaKind::Video));
+        assert_eq!(infer_kind_from_name("voice.m4a"), Some(MediaKind::Audio));
+        assert_eq!(infer_kind_from_name("report.pdf"), Some(MediaKind::File));
+    }
+
+    #[test]
+    fn test_to_image_element_explicit_metadata_flag() {
+        let derived = ResolvedMedia {
+            bytes: vec![1, 2, 3],
+            name: Some("photo.png".into()),
+            mime: Some("image/png".into()),
+            kind: MediaKind::Image,
+            explicit_metadata: false,
+        };
+        assert!(derived.to_image_element().is_string());
+
+        let explicit = ResolvedMedia {
+            bytes: vec![1, 2, 3],
+            name: Some("cat.png".into()),
+            mime: None,
+            kind: MediaKind::Image,
+            explicit_metadata: true,
+        };
+        let elem = explicit.to_image_element();
+        assert!(elem.is_object());
+        assert_eq!(elem["name"], "cat.png");
+    }
+
+    #[test]
+    fn test_null_defaults_and_numeric_or_string_ids() {
+        let cfg: IrisConfig = serde_json::from_value(json!({
+            "bot_name": null,
+            "bot_http_port": null,
+            "web_server_endpoint": null,
+            "db_polling_rate": "250",
+            "message_send_rate": null,
+            "bot_id": null,
+            "include_system_events": null,
+            "enable_extension": null
+        }))
+        .unwrap();
+        assert_eq!(cfg.bot_name, "");
+        assert_eq!(cfg.bot_http_port, 0);
+        assert_eq!(cfg.db_polling_rate, 250);
+        assert_eq!(cfg.bot_id, 0);
+        assert!(cfg.include_system_events);
+        assert!(!cfg.enable_extension);
+
+        let rx: Reaction = serde_json::from_value(json!({
+            "id": "3",
+            "emotion_id": 1200509,
+            "count": null,
+            "label": "👍"
+        }))
+        .unwrap();
+        assert_eq!(rx.id, Some(3));
+        assert_eq!(rx.emotion_id.as_deref(), Some("1200509"));
+        assert_eq!(rx.count, 0);
+
+        let page: MessagePage = serde_json::from_value(json!({
+            "items": null,
+            "next_cursor": 987654,
+            "has_more": null
+        }))
+        .unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.next_cursor.as_deref(), Some("987654"));
+        assert!(!page.has_more);
+
+        let ps: ProcessStatus = serde_json::from_value(json!({
+            "port": "3000",
+            "bot_id": "12345",
+            "logs": null,
+            "last_logs": null
+        }))
+        .unwrap();
+        assert_eq!(ps.port, Some(3000));
+        assert_eq!(ps.bot_id, Some(12345));
+        assert!(ps.logs.is_empty());
+        assert!(ps.last_logs.is_empty());
+
+        let ds: DashboardStatus = serde_json::from_value(json!({
+            "isObserving": null,
+            "statusMessage": null,
+            "lastLogs": null
+        }))
+        .unwrap();
+        assert!(!ds.is_observing);
+        assert_eq!(ds.status_message, "");
+        assert!(ds.last_logs.is_empty());
+
+        let dr: DeletedRecovery = serde_json::from_value(json!({
+            "deleted": null,
+            "log_id": 111,
+            "marker_id": "222",
+            "original_exists": null
+        }))
+        .unwrap();
+        assert!(!dr.deleted);
+        assert_eq!(dr.log_id.as_deref(), Some("111"));
+        assert_eq!(dr.marker_id.as_deref(), Some("222"));
+        assert!(!dr.original_exists);
+
+        let room: RoomSummary = serde_json::from_value(json!({
+            "id": 2001,
+            "name": "Dev",
+            "updated_at": 1700000000
+        }))
+        .unwrap();
+        assert_eq!(room.id, "2001");
+        assert_eq!(room.id_i64(), Some(2001));
+        assert_eq!(room.updated_at.as_deref(), Some("1700000000"));
+
+        let hit: SearchHit = serde_json::from_value(json!({
+            "id": "555",
+            "preview": null,
+            "chat_id": 2001,
+            "user_id": 42,
+            "created_at": 1700000100
+        }))
+        .unwrap();
+        assert_eq!(hit.id, 555);
+        assert_eq!(hit.preview, "");
+        assert_eq!(hit.chat_id.as_deref(), Some("2001"));
+        assert_eq!(hit.user_id.as_deref(), Some("42"));
+        assert_eq!(hit.created_at.as_deref(), Some("1700000100"));
+
+        let dec: DecryptResponse = serde_json::from_value(json!({
+            "error": "bad ciphertext"
+        }))
+        .unwrap();
+        assert_eq!(dec.plain_text, "");
+        assert_eq!(dec.error.as_deref(), Some("bad ciphertext"));
+    }
 }

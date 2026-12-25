@@ -235,7 +235,7 @@ impl ChatRoomRecord {
             room_type: get_str(row, "type").unwrap_or("").to_owned(),
             active_member_ids,
             active_members_count: get_i64(row, "active_members_count").unwrap_or(0) as i32,
-            last_log_id: get_i64(row, "last_log_id"),
+            last_log_id: get_i64(row, "last_log_id").filter(|&id| id > 0),
             last_updated_at: get_i64(row, "last_updated_at").unwrap_or(0),
             unread_count: get_i64(row, "unread_count").unwrap_or(0) as i32,
             link_id,
@@ -383,6 +383,69 @@ pub struct ChatLogMetaRecord {
 }
 
 impl ChatLogMetaRecord {
+    /// Parse emoji reactions from a `meta_type == 2` row.
+    ///
+    /// Supports both native KakaoTalk `db2.chat_log_meta` payloads
+    /// (`{"rx":[{"k":3,"o":"1200509_021","c":4,"a":{"ko":"👍"}}]}`) and
+    /// array-shaped reaction entries (`[{"id":3,"emotion_id":"...","count":4,"label":"👍"}]`).
+    pub fn parsed_reactions(&self) -> Vec<crate::api::Reaction> {
+        if self.meta_type != 2 {
+            return Vec::new();
+        }
+        let entries = self
+            .content
+            .get("rx")
+            .and_then(Value::as_array)
+            .or_else(|| self.content.get("reactions").and_then(Value::as_array))
+            .or_else(|| self.content.as_array());
+
+        let Some(entries) = entries else {
+            return Vec::new();
+        };
+
+        entries
+            .iter()
+            .filter_map(|item| {
+                let obj = item.as_object()?;
+                let id = obj
+                    .get("k")
+                    .or_else(|| obj.get("id"))
+                    .and_then(crate::api::json_as_i64);
+                let emotion_id = obj
+                    .get("o")
+                    .or_else(|| obj.get("emotion_id"))
+                    .and_then(json_as_string);
+                let count = obj
+                    .get("c")
+                    .or_else(|| obj.get("count"))
+                    .and_then(crate::api::json_as_i64)
+                    .unwrap_or(0);
+                let label = obj
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        obj.get("a").and_then(|a| match a {
+                            Value::String(s) => Some(s.clone()),
+                            Value::Object(map) => map
+                                .get("ko")
+                                .or_else(|| map.get("en"))
+                                .and_then(Value::as_str)
+                                .or_else(|| map.values().find_map(Value::as_str))
+                                .map(ToOwned::to_owned),
+                            _ => None,
+                        })
+                    });
+                Some(crate::api::Reaction {
+                    id,
+                    emotion_id,
+                    count,
+                    label,
+                })
+            })
+            .collect()
+    }
+
     fn from_row(row: &QueryRow) -> Self {
         Self {
             chat_id: get_i64(row, "chat_id").unwrap_or(0),
@@ -494,6 +557,26 @@ impl KakaoDb {
         Ok(rows.iter().map(ChatLogRecord::from_row).collect())
     }
 
+    /// Fetch active messages inside a specific thread in a room, oldest first, auto-decrypted.
+    pub async fn thread_logs(
+        &self,
+        room_id: i64,
+        thread_id: i64,
+        limit: u32,
+    ) -> Result<Vec<ChatLogRecord>> {
+        let rows = self
+            .api
+            .query(
+                "SELECT _id, id, type, chat_id, user_id, message, attachment, created_at, deleted_at, prev_id, thread_id, v \
+                 FROM db1.chat_logs \
+                 WHERE chat_id = ? AND thread_id = ? AND deleted_at = 0 \
+                 ORDER BY _id ASC LIMIT ?",
+                vec![json!(room_id), json!(thread_id), json!(limit)],
+            )
+            .await?;
+        Ok(rows.iter().map(ChatLogRecord::from_row).collect())
+    }
+
     /// Fetch a typed [`ChatRoomRecord`] from `db1.chat_rooms`.
     pub async fn room_info(&self, room_id: i64) -> Result<Option<ChatRoomRecord>> {
         let rows = self
@@ -575,6 +658,28 @@ impl KakaoDb {
         Ok(rows.iter().map(OpenChatMemberRecord::from_row).collect())
     }
 
+    /// Fetch OpenChat members for a room ID by joining `db1.chat_rooms` to `db2.open_chat_member`
+    /// via `link_id` (auto-decrypts nicknames & profile URLs).
+    pub async fn open_chat_members_for_room(
+        &self,
+        room_id: i64,
+        limit: u32,
+    ) -> Result<Vec<OpenChatMemberRecord>> {
+        let rows = self
+            .api
+            .query(
+                "SELECT m.link_id, m.user_id, m.nickname, m.profile_image_url, \
+                        m.original_profile_image_url, m.link_member_type, m.privilege, m.enc \
+                 FROM db1.chat_rooms AS r \
+                 INNER JOIN db2.open_chat_member AS m ON m.link_id = r.link_id \
+                 WHERE r.id = ? AND r.link_id > 0 \
+                 ORDER BY m._id DESC LIMIT ?",
+                vec![json!(room_id), json!(limit)],
+            )
+            .await?;
+        Ok(rows.iter().map(OpenChatMemberRecord::from_row).collect())
+    }
+
     /// Fetch per-message metadata rows (including `meta_type == 2` reactions) from `db2.chat_log_meta`.
     pub async fn log_meta(&self, room_id: i64, log_id: i64) -> Result<Vec<ChatLogMetaRecord>> {
         let rows = self
@@ -603,7 +708,7 @@ impl KakaoDb {
                 "SELECT user_id, COUNT(*) AS msg_count, MAX(created_at) AS last_at \
                  FROM db1.chat_logs \
                  WHERE chat_id = ? AND deleted_at = 0 AND created_at >= ? \
-                   AND (v LIKE '%\"origin\":\"MSG\"%' OR v LIKE '%\"origin\":\"WRITE\"%' OR v LIKE '%\"origin\":\"POST\"%') \
+                   AND json_extract(v, '$.origin') IN ('MSG', 'WRITE', 'POST') \
                  GROUP BY user_id \
                  ORDER BY msg_count DESC LIMIT ?",
                 vec![json!(room_id), json!(since_epoch_sec), json!(limit)],
@@ -646,11 +751,11 @@ impl KakaoDb {
             .collect())
     }
 
-    /// List column definitions for a table inside `schema` (`PRAGMA <schema>.table_info(<table>)`).
+    /// List column definitions for a table inside `schema` (`PRAGMA <schema>.table_info("<table>")`).
     pub async fn table_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>> {
         validate_ident(schema)?;
         validate_ident(table)?;
-        let sql = format!("PRAGMA {schema}.table_info({table})");
+        let sql = format!(r#"PRAGMA {schema}.table_info("{table}")"#);
         let rows = self.api.query(&sql, vec![]).await?;
         Ok(rows
             .iter()
@@ -667,16 +772,29 @@ impl KakaoDb {
 }
 
 fn validate_ident(ident: &str) -> Result<()> {
-    if ident.is_empty()
-        || !ident
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    let mut bytes = ident.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(crate::Error::InvalidInput(format!(
+            "invalid SQLite identifier '{ident}'"
+        )));
+    };
+    if first.is_ascii_digit()
+        || !(first.is_ascii_alphabetic() || first == b'_')
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
         return Err(crate::Error::InvalidInput(format!(
             "invalid SQLite identifier '{ident}'"
         )));
     }
     Ok(())
+}
+
+fn json_as_string(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 fn get_str<'a>(row: &'a QueryRow, key: &str) -> Option<&'a str> {
@@ -690,4 +808,145 @@ fn get_i64(row: &QueryRow, key: &str) -> Option<i64> {
 fn parse_json_opt(raw: Option<&str>) -> Value {
     raw.and_then(|s| serde_json::from_str::<Value>(s).ok())
         .unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::MockIrisServer;
+
+    #[test]
+    fn test_validate_ident_rejects_leading_digits_and_injection() {
+        assert!(validate_ident("db1").is_ok());
+        assert!(validate_ident("_chat_logs_2").is_ok());
+        assert!(validate_ident("").is_err());
+        assert!(validate_ident("123").is_err());
+        assert!(validate_ident("1db").is_err());
+        assert!(validate_ident("chat_logs; DROP TABLE x").is_err());
+        assert!(validate_ident("chat-logs").is_err());
+    }
+
+    #[test]
+    fn test_chat_room_record_normalizes_last_log_id() {
+        let mut row = QueryRow::new();
+        row.insert("id".into(), Some("2001".into()));
+        row.insert("last_log_id".into(), Some("0".into()));
+        assert_eq!(ChatRoomRecord::from_row(&row).last_log_id, None);
+
+        row.insert("last_log_id".into(), Some("-1".into()));
+        assert_eq!(ChatRoomRecord::from_row(&row).last_log_id, None);
+
+        row.insert("last_log_id".into(), Some("999".into()));
+        assert_eq!(ChatRoomRecord::from_row(&row).last_log_id, Some(999));
+    }
+
+    #[test]
+    fn test_chat_log_meta_parsed_reactions() {
+        // Native KakaoTalk db2.chat_log_meta content.rx shape
+        let native = ChatLogMetaRecord {
+            chat_id: 2001,
+            log_id: 1001,
+            meta_type: 2,
+            content: json!({
+                "rx": [
+                    { "k": 3, "o": "1200509_021", "c": 4, "a": { "ko": "👍" } },
+                    { "k": "5", "o": 1200509, "c": "2", "a": "❤️" }
+                ]
+            }),
+            revision: 1,
+        };
+        let rx = native.parsed_reactions();
+        assert_eq!(rx.len(), 2);
+        assert_eq!(rx[0].id, Some(3));
+        assert_eq!(rx[0].emotion_id.as_deref(), Some("1200509_021"));
+        assert_eq!(rx[0].count, 4);
+        assert_eq!(rx[0].label.as_deref(), Some("👍"));
+        assert_eq!(rx[1].id, Some(5));
+        assert_eq!(rx[1].emotion_id.as_deref(), Some("1200509"));
+        assert_eq!(rx[1].count, 2);
+        assert_eq!(rx[1].label.as_deref(), Some("❤️"));
+
+        // Direct array shape
+        let array_meta = ChatLogMetaRecord {
+            chat_id: 2001,
+            log_id: 1002,
+            meta_type: 2,
+            content: json!([
+                { "id": 1, "emotion_id": "e1", "count": 7, "label": "😂" }
+            ]),
+            revision: 2,
+        };
+        let rx2 = array_meta.parsed_reactions();
+        assert_eq!(rx2.len(), 1);
+        assert_eq!(rx2[0].id, Some(1));
+        assert_eq!(rx2[0].count, 7);
+        assert_eq!(rx2[0].label.as_deref(), Some("😂"));
+
+        // Non-reaction meta_type returns empty
+        let other = ChatLogMetaRecord {
+            meta_type: 1,
+            ..native
+        };
+        assert!(other.parsed_reactions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_new_kakao_db_helpers_and_quoted_table_info() {
+        let server = MockIrisServer::start().await.unwrap();
+        let db = IrisApi::new(server.endpoint().clone()).db();
+
+        let mut member_row = QueryRow::new();
+        member_row.insert("link_id".into(), Some("555".into()));
+        member_row.insert("user_id".into(), Some("10000000001".into()));
+        member_row.insert("nickname".into(), Some("Alice".into()));
+        member_row.insert("link_member_type".into(), Some("4".into()));
+        member_row.insert("enc".into(), Some("31".into()));
+        server.mock_query("INNER JOIN db2.open_chat_member", vec![member_row]);
+
+        let members = db.open_chat_members_for_room(2001, 20).await.unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].nickname.as_deref(), Some("Alice"));
+        assert_eq!(members[0].member_type(), MemberType::Manager);
+
+        let mut thread_row = QueryRow::new();
+        thread_row.insert("_id".into(), Some("10".into()));
+        thread_row.insert("id".into(), Some("5001".into()));
+        thread_row.insert("type".into(), Some("1".into()));
+        thread_row.insert("chat_id".into(), Some("2001".into()));
+        thread_row.insert("user_id".into(), Some("42".into()));
+        thread_row.insert("message".into(), Some("thread reply".into()));
+        thread_row.insert("thread_id".into(), Some("4999".into()));
+        thread_row.insert("deleted_at".into(), Some("0".into()));
+        thread_row.insert("v".into(), Some(r#"{"origin":"MSG"}"#.into()));
+        server.mock_query("thread_id = ?", vec![thread_row]);
+
+        let tlogs = db.thread_logs(2001, 4999, 50).await.unwrap();
+        assert_eq!(tlogs.len(), 1);
+        assert_eq!(tlogs[0].thread_id, Some(4999));
+        assert_eq!(tlogs[0].message, "thread reply");
+
+        let mut stat_row = QueryRow::new();
+        stat_row.insert("user_id".into(), Some("42".into()));
+        stat_row.insert("msg_count".into(), Some("9".into()));
+        stat_row.insert("last_at".into(), Some("1700000100".into()));
+        server.mock_query("json_extract(v, '$.origin')", vec![stat_row]);
+
+        let stats = db.room_message_stats(2001, 0, 5).await.unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].msg_count, 9);
+
+        let mut col_row = QueryRow::new();
+        col_row.insert("cid".into(), Some("0".into()));
+        col_row.insert("name".into(), Some("id".into()));
+        col_row.insert("type".into(), Some("INTEGER".into()));
+        col_row.insert("notnull".into(), Some("1".into()));
+        col_row.insert("pk".into(), Some("1".into()));
+        server.mock_query(r#"PRAGMA db1.table_info("chat_logs")"#, vec![col_row]);
+
+        let cols = db.table_columns("db1", "chat_logs").await.unwrap();
+        assert_eq!(cols.len(), 1);
+        assert_eq!(cols[0].name, "id");
+        assert!(db.table_columns("1db", "chat_logs").await.is_err());
+        assert!(db.table_columns("db1", "9table").await.is_err());
+    }
 }
