@@ -268,7 +268,7 @@ async fn test_kakao_db_typed_helpers_and_introspection() -> Result<()> {
     log_row.insert("created_at".into(), Some("1700000100".into()));
     log_row.insert("deleted_at".into(), Some("0".into()));
     log_row.insert("v".into(), Some(r#"{"origin":"MSG","enc":31}"#.into()));
-    server.mock_query("ORDER BY _id DESC", vec![log_row]);
+    server.mock_query("FROM db1.chat_logs", vec![log_row]);
 
     let mut member_row = iris_rs::api::QueryRow::new();
     member_row.insert("link_id".into(), Some("555".into()));
@@ -316,7 +316,7 @@ async fn test_kakao_db_typed_helpers_and_introspection() -> Result<()> {
     stat_row.insert("user_id".into(), Some("10".into()));
     stat_row.insert("msg_count".into(), Some("42".into()));
     stat_row.insert("last_at".into(), Some("1700000999".into()));
-    server.mock_query("\"origin\":\"MSG\"", vec![stat_row]);
+    server.mock_query("json_extract(v, '$.origin')", vec![stat_row]);
     let stats = db.room_message_stats(2001, 0, 5).await?;
     assert_eq!(stats.len(), 1);
     assert_eq!(stats[0].msg_count, 42);
@@ -452,6 +452,101 @@ async fn test_api_resilience_errors_fallback_retries_bounds_and_2610_events() ->
         retry_replies.last().and_then(|r| r.as_text()),
         Some("None|Some(64)")
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_new_args_endpoint_mentions_formatting_and_kakaodb_helpers() -> Result<()> {
+    // 1. Args: apostrophes preserved, quoted flags not stripped, take_option_as::<T>
+    let mut args = Args::parse(r#"don't touch "--urgent" --limit=15 Alice's note"#);
+    assert!(!args.take_flag("--urgent"));
+    assert_eq!(args.take_option_as::<u32>("--limit")?, Some(15));
+    assert_eq!(args.next_str().as_deref(), Some("don't"));
+    assert_eq!(args.next_str().as_deref(), Some("touch"));
+    assert_eq!(args.next_str().as_deref(), Some("--urgent"));
+    assert_eq!(args.rest(), "Alice's note");
+
+    // 2. Endpoint: bare :80, uppercase scheme, subpath /ws stripping
+    let ep80 = IrisEndpoint::parse("127.0.0.1:80")?;
+    assert_eq!(ep80.http_base(), "http://127.0.0.1:80");
+    let ep_upper = IrisEndpoint::parse("HTTP://localhost:3000")?;
+    assert_eq!(ep_upper.http_base(), "http://localhost:3000");
+    let ep_sub = IrisEndpoint::parse("WSS://iris.example.com:8443/sub/ws")?;
+    assert_eq!(ep_sub.http_base(), "https://iris.example.com:8443/sub");
+    assert_eq!(ep_sub.ws_url(), "wss://iris.example.com:8443/sub/ws");
+
+    // 3. Message mentions + fmt::auto_fold + split_chunks
+    let api = IrisApi::from_url("127.0.0.1:3000")?;
+    let mention_msg = Message::from_raw_parts(
+        1,
+        1,
+        "@Alice @Bob hello".into(),
+        json!({"mentions": [{"user_id": 1001, "at": [1]}, {"user_id": "2002", "at": [2]}]})
+            .to_string(),
+        json!({"origin": "MSG"}),
+        None,
+        api,
+    );
+    assert_eq!(mention_msg.mentioned_user_ids(), vec![1001, 2002]);
+
+    let auto_folded = MessageBuilder::new()
+        .title("Long")
+        .line("a".repeat(80))
+        .auto_fold(20)
+        .build();
+    assert!(auto_folded.contains(&"\u{200b}".repeat(500)));
+
+    let chunks = split_chunks("hello world foo bar baz", 11);
+    assert!(chunks.len() >= 2);
+    assert!(chunks.iter().all(|c| c.chars().count() <= 11));
+
+    // 4. KakaoDb new helpers: open_chat_members_for_room, thread_logs, parsed_reactions
+    let server = MockIrisServer::start().await?;
+    let db = IrisApi::new(server.endpoint().clone()).db();
+
+    let mut mrow = iris_rs::api::QueryRow::new();
+    mrow.insert("link_id".into(), Some("555".into()));
+    mrow.insert("user_id".into(), Some("10000000009".into()));
+    mrow.insert("nickname".into(), Some("RoomStaff".into()));
+    mrow.insert("link_member_type".into(), Some("4".into()));
+    mrow.insert("enc".into(), Some("31".into()));
+    server.mock_query("INNER JOIN db2.open_chat_member", vec![mrow]);
+    let room_members = db.open_chat_members_for_room(2001, 10).await?;
+    assert_eq!(room_members.len(), 1);
+    assert_eq!(room_members[0].member_type(), MemberType::Manager);
+
+    let mut trow = iris_rs::api::QueryRow::new();
+    trow.insert("_id".into(), Some("9".into()));
+    trow.insert("id".into(), Some("9009".into()));
+    trow.insert("type".into(), Some("1".into()));
+    trow.insert("chat_id".into(), Some("2001".into()));
+    trow.insert("thread_id".into(), Some("5000".into()));
+    trow.insert("user_id".into(), Some("1001".into()));
+    trow.insert("message".into(), Some("thread reply".into()));
+    trow.insert("attachment".into(), Some("{}".into()));
+    trow.insert("created_at".into(), Some("1700000200".into()));
+    trow.insert("deleted_at".into(), Some("0".into()));
+    trow.insert("v".into(), Some(r#"{"origin":"MSG"}"#.into()));
+    server.mock_query("AND thread_id = ?", vec![trow]);
+    let tlogs = db.thread_logs(2001, 5000, 10).await?;
+    assert_eq!(tlogs.len(), 1);
+    assert_eq!(tlogs[0].thread_id, Some(5000));
+
+    let mut rx_row = iris_rs::api::QueryRow::new();
+    rx_row.insert("chat_id".into(), Some("2001".into()));
+    rx_row.insert("log_id".into(), Some("9009".into()));
+    rx_row.insert("type".into(), Some("2".into()));
+    rx_row.insert(
+        "content".into(),
+        Some(r#"{"rx":[{"id":1,"count":3,"label":"❤️"}]}"#.into()),
+    );
+    rx_row.insert("revision".into(), Some("1".into()));
+    server.mock_query("FROM db2.chat_log_meta", vec![rx_row]);
+    let metas = db.log_meta(2001, 9009).await?;
+    let parsed_rx = metas[0].parsed_reactions();
+    assert_eq!(parsed_rx.len(), 1);
+    assert_eq!(parsed_rx[0].count, 3);
 
     Ok(())
 }

@@ -807,6 +807,28 @@ impl TestApp {
         self.send(msg).await
     }
 
+    /// Deterministically fire all registered `on_ready` closures and `EventHandler::on_ready`
+    /// callbacks against this test bot, returning every reply sent.
+    pub async fn trigger_ready(&self) -> Result<RecordedReplies> {
+        self.server.drain_replies();
+        self.bot.trigger_ready().await?;
+        Ok(RecordedReplies::new(self.server.drain_replies()))
+    }
+
+    /// Deterministically execute a named scheduled job registered via `Bot::every` /
+    /// `Bot::every_immediate` once, returning every reply sent (or `Err(Error::InvalidInput)`
+    /// if no scheduled job with `name` exists).
+    pub async fn run_job(&self, name: &str) -> Result<RecordedReplies> {
+        self.server.drain_replies();
+        let found = self.bot.run_scheduled_job(name).await?;
+        if !found {
+            return Err(crate::Error::InvalidInput(format!(
+                "no scheduled job named '{name}' registered on bot"
+            )));
+        }
+        Ok(RecordedReplies::new(self.server.drain_replies()))
+    }
+
     /// Send a customized [`TestMessage`], await all handlers deterministically,
     /// and return every reply sent during this dispatch.
     pub async fn send(&self, msg: TestMessage) -> Result<RecordedReplies> {

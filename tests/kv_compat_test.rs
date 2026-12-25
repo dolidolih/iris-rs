@@ -142,5 +142,33 @@ async fn test_kv_like_escaping_corrupt_json_and_async_concurrency() -> Result<()
     let file_kv = KvStore::open(path)?;
     assert!(file_kv.get_raw("broken").is_err());
 
+    // Atomic transactional update_async (20 concurrent increments -> exact 20) & NamespacedKv
+    let mut inc_handles = Vec::new();
+    for _ in 0..20 {
+        let kv_c = kv.clone();
+        inc_handles.push(tokio::spawn(async move {
+            kv_c.update_async("counter", |cur: &mut i64| *cur += 1)
+                .await
+        }));
+    }
+    for h in inc_handles {
+        h.await.unwrap()?;
+    }
+    assert_eq!(kv.get_async::<i64>("counter").await?, Some(20));
+
+    let ns_a = kv.namespace("room:100:");
+    let ns_b = kv.namespace("room:200:");
+    ns_a.put_async("title", &"Alpha").await?;
+    ns_b.put_async("title", &"Beta").await?;
+    assert_eq!(
+        ns_a.get_async::<String>("title").await?.as_deref(),
+        Some("Alpha")
+    );
+    assert_eq!(
+        ns_b.get_async::<String>("title").await?.as_deref(),
+        Some("Beta")
+    );
+    assert_eq!(ns_a.list_keys_async().await?, vec!["title"]);
+
     Ok(())
 }

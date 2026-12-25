@@ -788,3 +788,319 @@ async fn test_validate_manifest_and_webhook_server() -> Result<()> {
     handle.await.unwrap()?;
     Ok(())
 }
+
+#[tokio::test]
+async fn test_max_concurrency_one_ask_no_deadlock_confirm_and_self_echo() -> Result<()> {
+    let server = MockIrisServer::start().await?;
+    server.set_bot_id(999_999);
+
+    let bot = Client::with_parts(server.endpoint().clone(), KvStore::in_memory()?)
+        .prefix("!")
+        .max_concurrency(1)
+        .allow_self_commands(true)
+        .auto_fetch_long_message(false)
+        .on_command("confirmtest", |ctx| async move {
+            match ctx.confirm("진행할까요?", Duration::from_secs(2)).await? {
+                Some(true) => ctx.reply("confirmed-yes").await?,
+                Some(false) => ctx.reply("confirmed-no").await?,
+                None => ctx.reply("confirmed-timeout").await?,
+            };
+            Ok(())
+        })
+        .on_command("selfask", |ctx| async move {
+            let ans = ctx.ask("봇 질문?", Duration::from_secs(2)).await?;
+            ctx.reply(format!(
+                "self-ans={}",
+                ans.map(|a| a.text().to_owned()).unwrap_or_default()
+            ))
+            .await?;
+            Ok(())
+        });
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let run_bot = bot.clone();
+    let run_handle = tokio::spawn(async move {
+        run_bot
+            .run_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while server.ws_subscribers() == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 1. Even with max_concurrency(1), ctx.confirm releases its permit while parked so the
+    //    user's reply arrives instead of deadlocking!
+    server.broadcast_event(
+        &TestMessage::new("!confirmtest")
+            .from(1001, "Alice")
+            .into_raw_event(9501),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while server.recorded_replies().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.recorded_replies()[0].as_text(), Some("진행할까요?"));
+
+    server.broadcast_event(
+        &TestMessage::new("네")
+            .from(1001, "Alice")
+            .into_raw_event(9502),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while server.recorded_replies().len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        server.recorded_replies()[1].as_text(),
+        Some("confirmed-yes")
+    );
+    server.drain_replies();
+
+    // 2. Under allow_self_commands(true), bot's own echoed prompt (WRITE) must NOT self-consume `ctx.ask`!
+    server.broadcast_event(
+        &TestMessage::new("!selfask")
+            .from(999_999, "TestBot")
+            .origin("WRITE")
+            .into_raw_event(9503),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while server.recorded_replies().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.recorded_replies()[0].as_text(), Some("봇 질문?"));
+
+    // Simulate Iris echoing the bot's own prompt back as WRITE
+    server.broadcast_event(
+        &TestMessage::new("봇 질문?")
+            .from(999_999, "TestBot")
+            .origin("WRITE")
+            .into_raw_event(9504),
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Now send the actual answer from the bot account
+    server.broadcast_event(
+        &TestMessage::new("실제답변")
+            .from(999_999, "TestBot")
+            .origin("WRITE")
+            .into_raw_event(9505),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while server.recorded_replies().len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        server.recorded_replies()[1].as_text(),
+        Some("self-ans=실제답변")
+    );
+
+    let _ = shutdown_tx.send(());
+    run_handle.await.unwrap()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_reply_on_invalid_input_testapp_jobs_ready_and_reconnect() -> Result<()> {
+    let ready_count = Arc::new(AtomicUsize::new(0));
+    let reconnect_count = Arc::new(AtomicUsize::new(0));
+    let r1 = ready_count.clone();
+    let r2 = reconnect_count.clone();
+
+    let bot = Client::builder("127.0.0.1:3000")?
+        .in_memory_kv()?
+        .prefix("!")
+        .reply_on_invalid_input(true)
+        .on_ready(move |app| {
+            let c = r1.clone();
+            async move {
+                c.fetch_add(1, Ordering::Relaxed);
+                app.send_text(2001, "bot-ready").await?;
+                Ok(())
+            }
+        })
+        .on_reconnect(move |_app| {
+            let c = r2.clone();
+            async move {
+                c.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        })
+        .every("daily", Duration::from_secs(3600), |app| async move {
+            app.send_text(2001, "daily-briefing").await?;
+            Ok(())
+        })
+        .on_command("repeat", |ctx| async move {
+            let mut args = ctx.args();
+            let count: u32 = args.require("횟수")?;
+            let word = args.require_str("단어")?;
+            ctx.reply(format!("{word}x{count}")).await?;
+            Ok(())
+        });
+
+    let app = TestApp::new(bot).await?;
+
+    // InvalidInput automatically replies with Korean hint
+    let bad = app.send_message("!repeat abc").await?;
+    assert_eq!(bad.len(), 1);
+    assert!(bad.first_text().unwrap().contains("횟수"));
+
+    let ok = app.send_message("!repeat 3 안녕").await?;
+    assert_eq!(ok.texts(), vec!["안녕x3"]);
+
+    // Deterministic TestApp::trigger_ready & TestApp::run_job
+    let ready_replies = app.trigger_ready().await?;
+    assert_eq!(ready_replies.texts(), vec!["bot-ready"]);
+    assert_eq!(ready_count.load(Ordering::Relaxed), 1);
+
+    let job_replies = app.run_job("daily").await?;
+    assert_eq!(job_replies.texts(), vec!["daily-briefing"]);
+    assert!(app.run_job("nonexistent").await.is_err());
+
+    // Live WS disconnect fires on_reconnect (NOT on_ready a second time)
+    let ws_ready = Arc::new(AtomicUsize::new(0));
+    let ws_recon = Arc::new(AtomicUsize::new(0));
+    let wr1 = ws_ready.clone();
+    let wr2 = ws_recon.clone();
+    let server = MockIrisServer::start().await?;
+    let ws_bot = Client::with_parts(server.endpoint().clone(), KvStore::in_memory()?)
+        .reconnect_delay(Duration::from_millis(60))
+        .on_ready(move |_| {
+            let c = wr1.clone();
+            async move {
+                c.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        })
+        .on_reconnect(move |_| {
+            let c = wr2.clone();
+            async move {
+                c.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        });
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        ws_bot
+            .run_until(async move {
+                let _ = rx.await;
+            })
+            .await
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while ws_ready.load(Ordering::Relaxed) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(ws_ready.load(Ordering::Relaxed), 1);
+
+    server.disconnect_ws_clients();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while ws_recon.load(Ordering::Relaxed) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(ws_ready.load(Ordering::Relaxed), 1);
+    assert!(ws_recon.load(Ordering::Relaxed) >= 1);
+
+    let _ = tx.send(());
+    handle.await.unwrap()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_webhook_secret_chunked_and_legacy_sql_fallback() -> Result<()> {
+    let server = MockIrisServer::start().await?;
+    let bot = Client::builder(server.url())?
+        .in_memory_kv()?
+        .prefix("!")
+        .webhook_secret("top-secret-token")
+        .auto_fetch_long_message(false)
+        .on_command("echo", |ctx| async move {
+            ctx.reply(ctx.require_param()?).await?;
+            Ok(())
+        });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let wh_bot = bot.clone();
+    let handle = tokio::spawn(async move {
+        wh_bot
+            .serve_webhook_listener(listener, async move {
+                let _ = rx.await;
+            })
+            .await
+    });
+
+    let http = reqwest::Client::new();
+    let event = TestMessage::new("!echo chunked-ok").into_raw_event(8001);
+
+    // Wrong secret -> 401
+    let unauth = http
+        .post(format!("http://{addr}/webhook"))
+        .header("X-Iris-Secret", "wrong")
+        .json(&event)
+        .send()
+        .await?;
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    // Unsupported method -> 405
+    let bad_method = http
+        .put(format!("http://{addr}/webhook"))
+        .header("X-Iris-Secret", "top-secret-token")
+        .send()
+        .await?;
+    assert_eq!(bad_method.status().as_u16(), 405);
+
+    // Chunked transfer-encoding with valid secret -> 200
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let payload = serde_json::to_string(&event)?;
+    let mid = payload.len() / 2;
+    let p1 = &payload[..mid];
+    let p2 = &payload[mid..];
+    let raw_req = format!(
+        "POST /webhook HTTP/1.1\r\nHost: {addr}\r\nX-Iris-Secret: top-secret-token\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        p1.len(),
+        p1,
+        p2.len(),
+        p2
+    );
+    let mut tcp = tokio::net::TcpStream::connect(addr).await?;
+    tcp.write_all(raw_req.as_bytes()).await?;
+    let mut resp_buf = String::new();
+    tcp.read_to_string(&mut resp_buf).await?;
+    assert!(resp_buf.starts_with("HTTP/1.1 200 OK"), "resp: {resp_buf}");
+    assert_eq!(server.recorded_replies()[0].as_text(), Some("chunked-ok"));
+
+    let _ = tx.send(());
+    handle.await.unwrap()?;
+
+    // Legacy 404 fallback for get_source / get_previous_chat
+    let fb_bot = Client::builder("127.0.0.1:3000")?
+        .in_memory_kv()?
+        .prefix("!")
+        .on_command("src", |ctx| async move {
+            let src = ctx.get_source().await?.expect("legacy source");
+            let prev = ctx.get_previous_chat(1).await?.expect("legacy prev");
+            ctx.reply(format!("{}|{}", src.text(), prev.text())).await?;
+            Ok(())
+        });
+    let app = TestApp::new(fb_bot).await?;
+    app.server().set_legacy_endpoints_404(true);
+    let id1 = app.seed_chat(TestMessage::new("origin-msg").id(500));
+    let id2 = app.seed_chat(TestMessage::new("prev-msg").id(501).prev_id(id1));
+    let replies = app
+        .send(
+            TestMessage::new("!src")
+                .id(502)
+                .prev_id(id2)
+                .as_reply_to(id1),
+        )
+        .await?;
+    assert_eq!(replies.texts(), vec!["origin-msg|prev-msg"]);
+
+    Ok(())
+}

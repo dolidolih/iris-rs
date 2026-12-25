@@ -222,6 +222,7 @@ async fn test_cli_adhoc_commands_against_mock_server() -> Result<()> {
     assert!(mod_dir.join("CLAUDE.md").exists());
     assert!(mod_dir.join("src/routers/general.rs").exists());
     assert!(mod_dir.join("tests/bot_test.rs").exists());
+    assert!(mod_dir.join("src/lib.rs").exists());
     assert!(mod_dir.join("iris.db").exists());
 
     // 9. iris-rs init --iris-rs-version pins crates.io version cleanly
@@ -296,6 +297,87 @@ async fn test_cli_adhoc_commands_against_mock_server() -> Result<()> {
     assert!(out.status.success());
     let marker_text = std::fs::read_to_string(&marker)?;
     assert_eq!(marker_text.trim(), "2001:exec-hook-msg");
+
+    // 12. Piped stdin + --image sends BOTH caption text AND image!
+    let img_path = tmp.path().join("sample.png");
+    std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nfake")?;
+    let mut send_child = Command::new(bin_path())
+        .args([
+            "--url",
+            &url,
+            "send",
+            "2001",
+            "--image",
+            &img_path.to_string_lossy(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = send_child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        stdin.write_all(b"caption from stdin\r\n").await?;
+    }
+    let send_out = send_child.wait_with_output().await?;
+    assert!(
+        send_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&send_out.stderr)
+    );
+    let sent_both = server.drain_replies();
+    assert_eq!(sent_both.len(), 2);
+    assert_eq!(sent_both[0].as_text(), Some("caption from stdin"));
+    assert_eq!(sent_both[1].reply_type, "image_multiple");
+
+    // 13. Ambiguous --room-name fails clearly with candidate list & structured --json error
+    server.seed_room(MockRoom {
+        id: 2002,
+        name: "DevTeam-QA".into(),
+        room_type: "MultiChat".into(),
+        members: vec![1001],
+    });
+    let amb = Command::new(bin_path())
+        .args([
+            "--url",
+            &url,
+            "--json",
+            "send",
+            "--room-name",
+            "Dev",
+            "hello",
+        ])
+        .output()
+        .await?;
+    assert!(!amb.status.success());
+    let err_json: Value = serde_json::from_slice(&amb.stderr)?;
+    assert!(err_json["error"].as_str().unwrap_or("").contains("2001"));
+    assert!(err_json["error"].as_str().unwrap_or("").contains("2002"));
+
+    // 14. purge-logs rejects non-positive days
+    let bad_purge = Command::new(bin_path())
+        .args(["--url", &url, "purge-logs", "--days", "0", "--yes"])
+        .output()
+        .await?;
+    assert!(!bad_purge.status.success());
+
+    // 15. `iris-rs init .` derives crate name from current directory name
+    let dot_dir = tmp.path().join("cool-kakao-bot");
+    std::fs::create_dir_all(&dot_dir)?;
+    let dot_out = Command::new(bin_path())
+        .current_dir(&dot_dir)
+        .args([
+            "init",
+            ".",
+            "--template",
+            "minimal",
+            "--iris-rs-path",
+            env!("CARGO_MANIFEST_DIR"),
+        ])
+        .output()
+        .await?;
+    assert!(dot_out.status.success());
+    let dot_toml = std::fs::read_to_string(dot_dir.join("Cargo.toml"))?;
+    assert!(dot_toml.contains(r#"name = "cool-kakao-bot""#));
 
     Ok(())
 }

@@ -409,8 +409,10 @@ impl From<KakaoLinkFromArg> for crate::SearchFrom {
 pub enum KakaoLinkRoomTypeArg {
     All,
     OpenMulti,
+    OpenDirect,
     Multi,
     Direct,
+    Memo,
 }
 
 #[cfg(feature = "kakaolink")]
@@ -419,8 +421,10 @@ impl From<KakaoLinkRoomTypeArg> for crate::SearchRoomType {
         match arg {
             KakaoLinkRoomTypeArg::All => Self::All,
             KakaoLinkRoomTypeArg::OpenMulti => Self::OpenMultiChat,
+            KakaoLinkRoomTypeArg::OpenDirect => Self::OpenDirectChat,
             KakaoLinkRoomTypeArg::Multi => Self::MultiChat,
             KakaoLinkRoomTypeArg::Direct => Self::DirectChat,
+            KakaoLinkRoomTypeArg::Memo => Self::MemoChat,
         }
     }
 }
