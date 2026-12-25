@@ -11,6 +11,12 @@ use serde_json::json;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
     let iris_url = std::env::var("IRIS_URL").unwrap_or_else(|_| "127.0.0.1:3000".into());
 
     // Loads `kakaolink_config` from `iris.db` (or use `IrisLink::new(&iris_url, app_key, origin)?`).

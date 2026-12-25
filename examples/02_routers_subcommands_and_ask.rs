@@ -1,5 +1,5 @@
 //! Composable Routers, subcommand groups, quote-aware Args, Checks, Middleware,
-//! and interactive `ctx.ask(...)` conversations.
+//! non-blocking async KV (`*_async`), and interactive `ctx.ask(...)` conversations.
 //!
 //! Run: `IRIS_URL=127.0.0.1:3000 cargo run --example 02_routers_subcommands_and_ask`
 
@@ -20,18 +20,20 @@ fn todo_router() -> Router {
                         let urgent = args.take_flag("--urgent");
                         let text = args.rest();
                         if text.is_empty() {
-                            ctx.reply("사용법: !todo add [--urgent] <내용>").await?;
-                            return Ok(());
+                            return Err(Error::InvalidInput(
+                                "사용법: !todo add [--urgent] <내용>".into(),
+                            ));
                         }
                         let key = format!("todos:{}", ctx.room.id);
-                        let mut items: Vec<String> = ctx.kv().get(&key)?.unwrap_or_default();
+                        let mut items: Vec<String> =
+                            ctx.kv().get_async(&key).await?.unwrap_or_default();
                         let entry = if urgent {
                             format!("[긴급] {text}")
                         } else {
                             text.to_owned()
                         };
                         items.push(entry.clone());
-                        ctx.kv().put(&key, &items)?;
+                        ctx.kv().put_async(&key, &items).await?;
                         ctx.reply(format!("추가 완료 (#{}): {entry}", items.len()))
                             .await?;
                         Ok(())
@@ -42,7 +44,8 @@ fn todo_router() -> Router {
                 .subcommand(
                     Command::new("list", |ctx| async move {
                         let key = format!("todos:{}", ctx.room.id);
-                        let items: Vec<String> = ctx.kv().get(&key)?.unwrap_or_default();
+                        let items: Vec<String> =
+                            ctx.kv().get_async(&key).await?.unwrap_or_default();
                         if items.is_empty() {
                             ctx.reply("등록된 할 일이 없습니다.").await?;
                             return Ok(());
@@ -61,13 +64,13 @@ fn todo_router() -> Router {
                         let mut args = ctx.args();
                         let num: usize = args.require("번호")?;
                         let key = format!("todos:{}", ctx.room.id);
-                        let mut items: Vec<String> = ctx.kv().get(&key)?.unwrap_or_default();
+                        let mut items: Vec<String> =
+                            ctx.kv().get_async(&key).await?.unwrap_or_default();
                         if num == 0 || num > items.len() {
-                            ctx.reply("올바른 번호를 입력하세요.").await?;
-                            return Ok(());
+                            return Err(Error::InvalidInput("올바른 번호를 입력하세요.".into()));
                         }
                         let removed = items.remove(num - 1);
-                        ctx.kv().put(&key, &items)?;
+                        ctx.kv().put_async(&key, &items).await?;
                         ctx.reply(format!("완료 처리: {removed}")).await?;
                         Ok(())
                     })
@@ -111,15 +114,36 @@ fn game_router() -> Router {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt().with_env_filter("info").init();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
     let iris_url = std::env::var("IRIS_URL").unwrap_or_else(|_| "127.0.0.1:3000".into());
 
-    Client::builder(&iris_url)?
+    let bot = Client::builder(&iris_url)?
         .prefix("!")
         .middleware(Middleware::logger())
         .merge(todo_router())
         .merge(game_router())
         .with_help_aliases(["help", "도움말"])
-        .run()
-        .await
+        .on_error(|err| async move {
+            if let Error::InvalidInput(msg) = err.error.as_ref()
+                && let Some(chat) = &err.chat
+            {
+                let _ = chat.reply(msg.clone()).await;
+                return Ok(());
+            }
+            tracing::error!(
+                event = %err.event,
+                handler = %err.handler,
+                error = %err.error,
+                "handler error"
+            );
+            Ok(())
+        });
+
+    bot.validate()?;
+    bot.run().await
 }

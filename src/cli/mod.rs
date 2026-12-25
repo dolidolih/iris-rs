@@ -5,7 +5,7 @@
 //! - Auto-loads `.env` (`IRIS_URL`, `IRIS_DB`)
 //! - Ad-hoc `send` (with stdin & `--room-name`), live `listen` (with JSONL & `--exec`),
 //!   `rooms`, `user`, `history`, `msg`, `search`, `query`, `decrypt`, `kakaolink`,
-//!   `config`, `doctor`, `daemon`, `purge-logs`, `admin`, `ban`, `kv`, `init`, `service`, `llms`.
+//!   `config`, `doctor`, `daemon`, `purge-logs`, `admin`, `ban`, `kv`, `init`, `service`, `llms`, `schema`.
 
 pub mod scaffold;
 pub mod service;
@@ -24,7 +24,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-use crate::api::{IrisApi, MediaInput, RoomMessagesQuery, SearchRequest, json_as_i32};
+use crate::api::{IrisApi, MediaInput, RoomMessagesQuery, SearchRequest, json_as_i32, json_as_i64};
 use crate::endpoint::IrisEndpoint;
 use crate::error::{Error, Result};
 use crate::kv::KvStore;
@@ -47,7 +47,7 @@ pub enum OutputFormat {
 )]
 pub struct Cli {
     /// Iris server URL (e.g. 127.0.0.1:3000 or http://host:3000). Reads IRIS_URL and .env.
-    #[arg(short, long, global = true)]
+    #[arg(short, long, global = true, env = "IRIS_URL")]
     pub url: Option<String>,
 
     /// Output format (text, json, jsonl, compact).
@@ -59,7 +59,7 @@ pub struct Cli {
     pub json: bool,
 
     /// Path to SQLite KV database (default: iris.db or IRIS_DB).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, env = "IRIS_DB")]
     pub db: Option<PathBuf>,
 
     /// Suppress non-essential status lines.
@@ -81,19 +81,29 @@ impl Cli {
 
     pub fn resolve_url(&self) -> String {
         self.url
-            .clone()
-            .or_else(|| std::env::var("IRIS_URL").ok().filter(|s| !s.is_empty()))
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                std::env::var("IRIS_URL")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
             .or_else(|| read_dotenv_key("IRIS_URL"))
             .unwrap_or_else(|| "127.0.0.1:3000".to_owned())
     }
 
     pub fn resolve_db_path(&self) -> PathBuf {
         self.db
-            .clone()
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .cloned()
             .or_else(|| {
                 std::env::var("IRIS_DB")
                     .ok()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .map(PathBuf::from)
             })
             .or_else(|| read_dotenv_key("IRIS_DB").map(PathBuf::from))
@@ -131,8 +141,12 @@ pub enum Commands {
     Query {
         /// SQL statement (use `?` placeholders for bind values).
         sql: String,
-        /// Optional bind parameters.
+        /// Optional bind parameters (integer strings auto-parse as i64).
         bind: Vec<String>,
+        /// Repeatable string bind parameter (always bound as SQL string without i64 coercion,
+        /// e.g. `"01234"` or `"-1"`). Appended after any positional `bind` values.
+        #[arg(long = "bind-str", allow_hyphen_values = true)]
+        bind_str: Vec<String>,
     },
 
     /// Decrypt a KakaoTalk ciphertext payload via POST /decrypt.
@@ -172,7 +186,7 @@ pub enum Commands {
     /// Permanently purge chat_logs older than N days (requires --yes).
     PurgeLogs {
         /// Cutoff age in days (decimals allowed, e.g. 0.5 = 12 hours).
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         days: f64,
         /// Confirm destructive deletion.
         #[arg(long)]
@@ -216,11 +230,11 @@ pub enum Commands {
 #[derive(Debug, ClapArgs)]
 pub struct SendArgs {
     /// Target room ID (optional if --room-name is supplied).
-    #[arg(long = "room", short = 'r')]
+    #[arg(long = "room", short = 'r', conflicts_with = "room_name")]
     pub room_id: Option<i64>,
 
     /// Look up target room ID by display name substring (via GET /rooms).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "room_id")]
     pub room_name: Option<String>,
 
     /// Positional room ID (if --room / --room-name not used) followed by message text.
@@ -245,6 +259,10 @@ pub struct ListenArgs {
     /// Filter by room ID or room name substring.
     #[arg(long)]
     pub room: Option<String>,
+
+    /// Filter by exact numeric room ID.
+    #[arg(long)]
+    pub room_id: Option<i64>,
 
     /// Filter by v.origin (e.g. MSG, NEWMEM, DELMEM, SYNCDLMSG). Repeatable.
     #[arg(long)]
@@ -287,15 +305,15 @@ pub struct RoomsArgs {
     pub search: Option<String>,
 
     /// Show members of a specific room ID.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["meta", "links"])]
     pub members: Option<i64>,
 
     /// Show full metadata of a specific room ID.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["members", "links"])]
     pub meta: Option<i64>,
 
     /// Show open-link metadata of a specific room ID.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["members", "meta"])]
     pub links: Option<i64>,
 }
 
@@ -307,13 +325,13 @@ pub struct HistoryArgs {
     #[arg(short = 'n', long, default_value_t = 20)]
     pub limit: u32,
     /// Cursor: messages with id < before.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["after", "around"])]
     pub before: Option<i64>,
     /// Cursor: messages with id > after.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["before", "around"])]
     pub after: Option<i64>,
     /// Cursor: messages around id.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["before", "after"])]
     pub around: Option<i64>,
     /// Filter by sender user ID.
     #[arg(long)]
@@ -321,6 +339,12 @@ pub struct HistoryArgs {
     /// Filter by comma-separated type names (e.g. text,photo).
     #[arg(long)]
     pub types: Option<String>,
+    /// Filter messages created at or after this Unix epoch timestamp (seconds).
+    #[arg(long = "from")]
+    pub from_created_at: Option<i64>,
+    /// Filter messages created at or before this Unix epoch timestamp (seconds).
+    #[arg(long = "to")]
+    pub to_created_at: Option<i64>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -328,16 +352,16 @@ pub struct MsgArgs {
     /// Snowflake chat log ID.
     pub log_id: i64,
     /// Fetch N-th previous message in the same room.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["next", "reactions", "deleted"])]
     pub prev: Option<u32>,
     /// Fetch N-th next message in the same room.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["prev", "reactions", "deleted"])]
     pub next: Option<u32>,
     /// Fetch emoji reactions attached to this message.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["prev", "next", "deleted"])]
     pub reactions: bool,
     /// Recover original text if this message (or marker) was deleted.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["prev", "next", "reactions"])]
     pub deleted: bool,
 }
 
@@ -353,6 +377,52 @@ pub struct SearchArgs {
     pub user: Option<i64>,
     #[arg(long)]
     pub types: Option<String>,
+    /// Filter messages created at or after this Unix epoch timestamp (seconds).
+    #[arg(long = "from")]
+    pub from_created_at: Option<i64>,
+    /// Filter messages created at or before this Unix epoch timestamp (seconds).
+    #[arg(long = "to")]
+    pub to_created_at: Option<i64>,
+}
+
+#[cfg(feature = "kakaolink")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum KakaoLinkFromArg {
+    All,
+    Friends,
+    Chatrooms,
+}
+
+#[cfg(feature = "kakaolink")]
+impl From<KakaoLinkFromArg> for crate::SearchFrom {
+    fn from(arg: KakaoLinkFromArg) -> Self {
+        match arg {
+            KakaoLinkFromArg::All => Self::All,
+            KakaoLinkFromArg::Friends => Self::Friends,
+            KakaoLinkFromArg::Chatrooms => Self::Chatrooms,
+        }
+    }
+}
+
+#[cfg(feature = "kakaolink")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum KakaoLinkRoomTypeArg {
+    All,
+    OpenMulti,
+    Multi,
+    Direct,
+}
+
+#[cfg(feature = "kakaolink")]
+impl From<KakaoLinkRoomTypeArg> for crate::SearchRoomType {
+    fn from(arg: KakaoLinkRoomTypeArg) -> Self {
+        match arg {
+            KakaoLinkRoomTypeArg::All => Self::All,
+            KakaoLinkRoomTypeArg::OpenMulti => Self::OpenMultiChat,
+            KakaoLinkRoomTypeArg::Multi => Self::MultiChat,
+            KakaoLinkRoomTypeArg::Direct => Self::DirectChat,
+        }
+    }
 }
 
 #[cfg(feature = "kakaolink")]
@@ -372,6 +442,12 @@ pub enum KakaoLinkCmd {
         /// Match receiver name by substring instead of exact match.
         #[arg(long)]
         contains: bool,
+        /// Where to search for the receiver (`all`, `friends`, `chatrooms`).
+        #[arg(long, value_enum, default_value_t = KakaoLinkFromArg::All)]
+        from: KakaoLinkFromArg,
+        /// Filter target chat room type (`all`, `open-multi`, `multi`, `direct`).
+        #[arg(long, value_enum, default_value_t = KakaoLinkRoomTypeArg::All)]
+        room_type: KakaoLinkRoomTypeArg,
         /// Override app_key stored in iris.db.
         #[arg(long)]
         app_key: Option<String>,
@@ -381,15 +457,44 @@ pub enum KakaoLinkCmd {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ConfigKey {
+    Endpoint,
+    Botname,
+    Dbrate,
+    Sendrate,
+    Botport,
+    Types,
+    Extension,
+    Systemevents,
+}
+
+impl ConfigKey {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Endpoint => "endpoint",
+            Self::Botname => "botname",
+            Self::Dbrate => "dbrate",
+            Self::Sendrate => "sendrate",
+            Self::Botport => "botport",
+            Self::Types => "types",
+            Self::Extension => "extension",
+            Self::Systemevents => "systemevents",
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ConfigCmd {
     /// Show current Iris server configuration.
     Get,
     /// Update a server configuration item.
     Set {
-        /// Key: endpoint | botname | dbrate | sendrate | botport | types | extension | systemevents
-        key: String,
+        /// Configuration key to update.
+        #[arg(value_enum)]
+        key: ConfigKey,
         /// New value (comma-separated for `types`, or empty string to clear; true/false for booleans).
+        #[arg(allow_hyphen_values = true)]
         value: String,
     },
 }
@@ -430,6 +535,9 @@ pub enum KvCmd {
     Put {
         key: String,
         value: String,
+        /// Always store value as a raw JSON string without JSON auto-parsing.
+        #[arg(long)]
+        string: bool,
     },
     Del {
         key: String,
@@ -464,10 +572,10 @@ pub struct InitArgs {
     #[arg(long, default_value = "127.0.0.1:3000")]
     pub iris_url: String,
     /// Local path to `iris-rs` crate (uses GitHub dependency if omitted).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "iris_rs_version")]
     pub iris_rs_path: Option<PathBuf>,
     /// Pin a crates.io version for `iris-rs` instead of the GitHub repository (e.g. `0.1`).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "iris_rs_path")]
     pub iris_rs_version: Option<String>,
     /// Overwrite existing files.
     #[arg(long)]
@@ -492,6 +600,9 @@ pub enum ServiceCmd {
         endpoint: Option<String>,
         #[arg(long)]
         name: Option<String>,
+        /// Linux user account to run the service under (defaults to $USER or root).
+        #[arg(long)]
+        user: Option<String>,
         #[arg(long)]
         binary: Option<PathBuf>,
         #[arg(long)]
@@ -537,9 +648,23 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 Some(d) => d,
                 None => std::env::current_dir()?,
             };
-            let project_name = target_dir
-                .file_name()
+            let resolved_for_name = std::fs::canonicalize(&target_dir).ok().or_else(|| {
+                let abs = if target_dir.is_absolute() {
+                    target_dir.clone()
+                } else {
+                    std::env::current_dir().ok()?.join(&target_dir)
+                };
+                if abs.file_name().is_some() {
+                    Some(abs)
+                } else {
+                    std::env::current_dir().ok()
+                }
+            });
+            let project_name = resolved_for_name
+                .as_deref()
+                .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
                 .unwrap_or("my-iris-bot")
                 .to_owned();
             let template = match args.template {
@@ -616,9 +741,13 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         Commands::Msg(args) => handle_msg(&url, args, fmt).await,
         Commands::Search(args) => handle_search(&url, args, fmt).await,
 
-        Commands::Query { sql, bind } => {
+        Commands::Query {
+            sql,
+            bind,
+            bind_str,
+        } => {
             let api = IrisApi::from_url(&url)?;
-            let bind_vals: Vec<Value> = bind
+            let mut bind_vals: Vec<Value> = bind
                 .into_iter()
                 .map(|s| {
                     if let Ok(n) = s.parse::<i64>() {
@@ -628,6 +757,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     }
                 })
                 .collect();
+            bind_vals.extend(bind_str.into_iter().map(Value::String));
             let rows = api.query(&sql, bind_vals).await?;
             match fmt {
                 OutputFormat::Text => {
@@ -687,19 +817,30 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 template_id,
                 args,
                 contains,
+                from,
+                room_type,
                 app_key,
                 origin,
             } => {
                 let template_args: Value = serde_json::from_str(&args)?;
-                let link = match (app_key, origin) {
-                    (Some(k), Some(o)) => crate::IrisLink::new(&url, k, o)?,
-                    _ => {
+                let (resolved_key, resolved_origin) = match (app_key, origin) {
+                    (Some(k), Some(o)) => (k, o),
+                    (opt_k, opt_o) => {
                         let kv = KvStore::open(&db_path)?;
-                        crate::IrisLink::from_kv(&url, &kv)?
+                        let stored = kv
+                            .kakaolink_config()?
+                            .ok_or(Error::KakaoLink(crate::KakaoLinkError::MissingConfig))?;
+                        (
+                            opt_k.unwrap_or(stored.app_key),
+                            opt_o.unwrap_or(stored.origin),
+                        )
                     }
                 };
+                let link = crate::IrisLink::new(&url, resolved_key, resolved_origin)?;
                 let req = crate::KakaoLinkSendRequest::new(&receiver, template_id, template_args)
-                    .search_exact(!contains);
+                    .search_exact(!contains)
+                    .search_from(from.into())
+                    .search_room_type(room_type.into());
                 link.send(req).await?;
                 match fmt {
                     OutputFormat::Text => {
@@ -738,13 +879,49 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     Ok(())
                 }
                 ConfigCmd::Set { key, value } => {
-                    let resp = match key.as_str() {
-                        "endpoint" => api.set_webhook_endpoint(&value).await?,
-                        "botname" => api.set_bot_name(&value).await?,
-                        "dbrate" => api.set_db_polling_rate(value.parse()?).await?,
-                        "sendrate" => api.set_message_send_rate(value.parse()?).await?,
-                        "botport" => api.set_bot_port(value.parse()?).await?,
-                        "types" => {
+                    let resp = match key {
+                        ConfigKey::Endpoint => api.set_webhook_endpoint(&value).await?,
+                        ConfigKey::Botname => api.set_bot_name(&value).await?,
+                        ConfigKey::Dbrate => {
+                            let ms: i64 = value.parse().map_err(|_| {
+                                Error::InvalidInput(format!(
+                                    "invalid dbrate '{value}': expected a non-negative integer"
+                                ))
+                            })?;
+                            if ms < 0 {
+                                return Err(Error::InvalidInput(format!(
+                                    "dbrate must be >= 0 (got {ms})"
+                                )));
+                            }
+                            api.set_db_polling_rate(ms).await?
+                        }
+                        ConfigKey::Sendrate => {
+                            let ms: i64 = value.parse().map_err(|_| {
+                                Error::InvalidInput(format!(
+                                    "invalid sendrate '{value}': expected a non-negative integer"
+                                ))
+                            })?;
+                            if ms < 0 {
+                                return Err(Error::InvalidInput(format!(
+                                    "sendrate must be >= 0 (got {ms})"
+                                )));
+                            }
+                            api.set_message_send_rate(ms).await?
+                        }
+                        ConfigKey::Botport => {
+                            let port: u16 = value.parse().map_err(|_| {
+                                Error::InvalidInput(format!(
+                                    "invalid botport '{value}': expected integer 1..=65535"
+                                ))
+                            })?;
+                            if port == 0 {
+                                return Err(Error::InvalidInput(
+                                    "botport must be between 1 and 65535 (got 0)".into(),
+                                ));
+                            }
+                            api.set_bot_port(port).await?
+                        }
+                        ConfigKey::Types => {
                             let list: Vec<&str> = value
                                 .split(',')
                                 .map(str::trim)
@@ -752,28 +929,24 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                                 .collect();
                             api.set_broadcast_types(&list).await?
                         }
-                        "extension" => {
+                        ConfigKey::Extension => {
                             let enable: bool = value.parse().map_err(|_| {
                                 Error::InvalidInput("expected 'true' or 'false'".into())
                             })?;
                             api.set_extension_enabled(enable).await?
                         }
-                        "systemevents" => {
+                        ConfigKey::Systemevents => {
                             let enable: bool = value.parse().map_err(|_| {
                                 Error::InvalidInput("expected 'true' or 'false'".into())
                             })?;
                             api.set_system_events_enabled(enable).await?
                         }
-                        other => {
-                            return Err(Error::InvalidInput(format!(
-                                "unknown config key '{other}' (valid: endpoint, botname, dbrate, sendrate, botport, types, extension, systemevents)"
-                            )));
-                        }
                     };
                     match fmt {
                         OutputFormat::Text => {
                             println!(
-                                "Updated {key}: {} ({})",
+                                "Updated {}: {} ({})",
+                                key.as_str(),
                                 resp.success,
                                 resp.message.as_deref().unwrap_or("")
                             );
@@ -804,6 +977,11 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         }
 
         Commands::PurgeLogs { days, yes } => {
+            if !days.is_finite() || days <= 0.0 {
+                return Err(Error::InvalidInput(format!(
+                    "--days must be a positive finite number (got {days})"
+                )));
+            }
             if !yes {
                 return Err(Error::InvalidInput(
                     "Refusing to delete chat_logs without `--yes`. Re-run with `--yes` to confirm."
@@ -832,6 +1010,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             ServiceCmd::Create {
                 endpoint,
                 name,
+                user,
                 binary,
                 env_file,
                 working_dir,
@@ -840,11 +1019,13 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             } => service::handle_create(service::ServiceCreateOptions {
                 endpoint,
                 name,
+                user,
                 binary,
                 env_file,
                 working_dir,
                 enable,
                 dry_run,
+                format: fmt,
             }),
             ServiceCmd::Start { name } => service::handle_action("start", name),
             ServiceCmd::Stop { name } => service::handle_action("stop", name),
@@ -867,6 +1048,11 @@ async fn handle_schema(url: &str, args: SchemaArgs, fmt: OutputFormat) -> Result
             None => ("db1", table_spec.as_str()),
         };
         let cols = db.table_columns(schema, table).await?;
+        if cols.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "table '{schema}.{table}' not found or has no columns"
+            )));
+        }
         match fmt {
             OutputFormat::Text => {
                 println!("Columns of {schema}.{table}:");
@@ -898,12 +1084,24 @@ async fn handle_schema(url: &str, args: SchemaArgs, fmt: OutputFormat) -> Result
 
     let dbs = db.attached_databases().await?;
     let mut schema_tables = serde_json::Map::new();
+    let mut schema_errors = serde_json::Map::new();
     for attached in &dbs {
         if attached.name == "main" {
             continue;
         }
-        let tables = db.tables(&attached.name).await.unwrap_or_default();
-        schema_tables.insert(attached.name.clone(), json!(tables));
+        match db.tables(&attached.name).await {
+            Ok(tables) => {
+                schema_tables.insert(attached.name.clone(), json!(tables));
+            }
+            Err(err) => {
+                eprintln!(
+                    "warning: failed to list tables for schema '{}': {err}",
+                    attached.name
+                );
+                schema_errors.insert(attached.name.clone(), json!(err.to_string()));
+                schema_tables.insert(attached.name.clone(), json!([]));
+            }
+        }
     }
 
     match fmt {
@@ -920,14 +1118,22 @@ async fn handle_schema(url: &str, args: SchemaArgs, fmt: OutputFormat) -> Result
                         &d.file
                     }
                 );
-                if let Some(tbls) = schema_tables.get(&d.name).and_then(Value::as_array) {
+                if let Some(err) = schema_errors.get(&d.name).and_then(Value::as_str) {
+                    println!("       [WARN] failed to list tables: {err}");
+                } else if let Some(tbls) = schema_tables.get(&d.name).and_then(Value::as_array) {
                     let names: Vec<&str> = tbls.iter().filter_map(Value::as_str).collect();
                     println!("       tables ({}): {}", names.len(), names.join(", "));
                 }
             }
             println!("\nTip: inspect columns with `iris-rs schema --live --table db1.chat_logs`");
         }
-        _ => print_json(&json!({ "databases": dbs, "tables": schema_tables }), fmt),
+        _ => {
+            let mut body = json!({ "databases": dbs, "tables": schema_tables });
+            if !schema_errors.is_empty() {
+                body["errors"] = Value::Object(schema_errors);
+            }
+            print_json(&body, fmt);
+        }
     }
     Ok(())
 }
@@ -939,19 +1145,51 @@ async fn handle_send(url: &str, args: SendArgs, fmt: OutputFormat) -> Result<()>
         (id, args.args)
     } else if let Some(ref name_query) = args.room_name {
         let rooms = api.list_rooms(Some(100)).await?;
-        let found = rooms
+        let exact: Vec<_> = rooms
             .iter()
-            .find(|r| r.name.as_deref() == Some(name_query.as_str()))
-            .or_else(|| {
-                rooms.iter().find(|r| {
+            .filter(|r| r.name.as_deref() == Some(name_query.as_str()))
+            .collect();
+        let found = if exact.len() == 1 {
+            exact[0]
+        } else if exact.len() > 1 {
+            let candidates = exact
+                .iter()
+                .map(|r| format!("{}: {}", r.id, r.name.as_deref().unwrap_or("(unnamed)")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Error::InvalidInput(format!(
+                "ambiguous --room-name '{name_query}' matched {} rooms ({candidates}). Use --room <id>.",
+                exact.len()
+            )));
+        } else {
+            let partial: Vec<_> = rooms
+                .iter()
+                .filter(|r| {
                     r.name
                         .as_deref()
                         .is_some_and(|n| n.contains(name_query.as_str()))
                 })
-            })
-            .ok_or_else(|| {
-                Error::InvalidInput(format!("no room found matching --room-name '{name_query}'"))
-            })?;
+                .collect();
+            match partial.as_slice() {
+                [] => {
+                    return Err(Error::InvalidInput(format!(
+                        "no room found matching --room-name '{name_query}'"
+                    )));
+                }
+                [only] => *only,
+                many => {
+                    let candidates = many
+                        .iter()
+                        .map(|r| format!("{}: {}", r.id, r.name.as_deref().unwrap_or("(unnamed)")))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(Error::InvalidInput(format!(
+                        "ambiguous --room-name '{name_query}' matched {} rooms ({candidates}). Use --room <id> or a more specific name.",
+                        many.len()
+                    )));
+                }
+            }
+        };
         let id = found.id_i64().ok_or_else(|| {
             Error::Message(format!("invalid room id '{}' returned by /rooms", found.id))
         })?;
@@ -972,13 +1210,13 @@ async fn handle_send(url: &str, args: SendArgs, fmt: OutputFormat) -> Result<()>
     let mut message_text = if msg_tokens.len() == 1 && msg_tokens[0] == "-" {
         let mut s = String::new();
         io::stdin().read_to_string(&mut s)?;
-        Some(s.trim_end_matches('\n').to_owned())
+        Some(s.trim_end_matches(['\r', '\n']).to_owned())
     } else if !msg_tokens.is_empty() {
         Some(msg_tokens.join(" "))
-    } else if args.images.is_empty() && args.media.is_none() && !io::stdin().is_terminal() {
+    } else if !io::stdin().is_terminal() {
         let mut s = String::new();
         io::stdin().read_to_string(&mut s)?;
-        let trimmed = s.trim_end_matches('\n').to_owned();
+        let trimmed = s.trim_end_matches(['\r', '\n']).to_owned();
         if trimmed.is_empty() {
             None
         } else {
@@ -1051,7 +1289,32 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
             eprintln!("Connecting to {} ...", endpoint.ws_url());
         }
 
-        let connect = tokio_tungstenite::connect_async(endpoint.ws_url()).await;
+        let connect = tokio::select! {
+            _ = tokio::signal::ctrl_c() => break 'outer,
+            res = tokio::time::timeout(
+                Duration::from_secs(15),
+                tokio_tungstenite::connect_async(endpoint.ws_url()),
+            ) => res,
+        };
+        let connect = match connect {
+            Ok(res) => res,
+            Err(_) => {
+                let err_msg = format!(
+                    "WebSocket connect timed out after 15s ({})",
+                    endpoint.ws_url()
+                );
+                if args.no_reconnect {
+                    return Err(Error::WebSocket(err_msg));
+                }
+                if !quiet {
+                    eprintln!("{err_msg} (retrying in 3s)");
+                }
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break 'outer,
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => continue 'outer,
+                }
+            }
+        };
         match connect {
             Ok((ws, _)) => {
                 if !quiet && matches!(fmt, OutputFormat::Text) {
@@ -1113,6 +1376,12 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
                         .and_then(|e| e.type_name.as_deref())
                         .unwrap_or_else(|| MessageType::classify(msg_type_code, origin));
 
+                    if let Some(target_room_id) = args.room_id {
+                        let ev_room_id = ev.raw.get("chat_id").and_then(json_as_i64);
+                        if ev_room_id != Some(target_room_id) {
+                            continue;
+                        }
+                    }
                     if let Some(ref rf) = args.room
                         && room_id != *rf
                         && !room_name.contains(rf.as_str())
@@ -1154,6 +1423,17 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
                     }
 
                     if let Some(ref exec_cmd) = args.exec {
+                        let permit = tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {
+                                let _ = write.send(WsMessage::Close(None)).await;
+                                break 'outer;
+                            }
+                            res = exec_sem.clone().acquire_owned() => match res {
+                                Ok(p) => p,
+                                Err(_) => break 'outer,
+                            }
+                        };
+
                         let event_json = serde_json::to_string(&ev)?;
                         let exec_cmd = exec_cmd.clone();
                         let url_owned = url.to_owned();
@@ -1165,12 +1445,9 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
                         let msg_id_owned = msg_id.clone();
                         let origin_owned = origin.to_owned();
                         let type_name_owned = type_name.to_owned();
-                        let sem = exec_sem.clone();
 
                         exec_tasks.spawn(async move {
-                            let Ok(_permit) = sem.acquire_owned().await else {
-                                return;
-                            };
+                            let _permit = permit;
                             let status = tokio::process::Command::new("sh")
                                 .arg("-c")
                                 .arg(&exec_cmd)
@@ -1188,8 +1465,16 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
                                 .stderr(Stdio::inherit())
                                 .status()
                                 .await;
-                            if let Err(err) = status {
-                                eprintln!("--exec failed: {err}");
+                            match status {
+                                Ok(exit) if !exit.success() => {
+                                    if !quiet {
+                                        eprintln!("--exec exited with {exit}");
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    eprintln!("--exec failed: {err}");
+                                }
                             }
                         });
                     }
@@ -1222,8 +1507,25 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
         }
     }
 
-    // Drain any in-flight `--exec` hooks cleanly before exiting.
-    while exec_tasks.join_next().await.is_some() {}
+    // Drain any in-flight `--exec` hooks cleanly (capped at 10s or a second Ctrl-C).
+    if !exec_tasks.is_empty() {
+        let drain = async { while exec_tasks.join_next().await.is_some() {} };
+        tokio::select! {
+            _ = drain => {}
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                if !quiet {
+                    eprintln!("Timed out waiting 10s for --exec hooks to finish; aborting remaining tasks.");
+                }
+                exec_tasks.abort_all();
+            }
+            _ = tokio::signal::ctrl_c() => {
+                if !quiet {
+                    eprintln!("Interrupted while draining --exec hooks; aborting remaining tasks.");
+                }
+                exec_tasks.abort_all();
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1240,6 +1542,11 @@ async fn handle_rooms(url: &str, args: RoomsArgs, fmt: OutputFormat) -> Result<(
                         m.user_id,
                         m.nickname.as_deref().unwrap_or("(unknown)")
                     );
+                }
+            }
+            OutputFormat::Jsonl => {
+                for m in &members {
+                    println!("{}", serde_json::to_string(m)?);
                 }
             }
             _ => print_json(&json!({ "room_id": room_id, "members": members }), fmt),
@@ -1316,8 +1623,21 @@ async fn handle_history(url: &str, args: HistoryArgs, fmt: OutputFormat) -> Resu
     if let Some(uid) = args.user {
         query = query.user_id(uid);
     }
+    if let (Some(f), Some(t)) = (args.from_created_at, args.to_created_at)
+        && f > t
+    {
+        return Err(Error::InvalidInput(format!(
+            "--from ({f}) must be <= --to ({t})"
+        )));
+    }
     if let Some(ts) = args.types {
         query = query.types(ts.split(',').map(str::trim).filter(|s| !s.is_empty()));
+    }
+    if let Some(from) = args.from_created_at {
+        query.from_created_at = Some(from);
+    }
+    if let Some(to) = args.to_created_at {
+        query.to_created_at = Some(to);
     }
 
     let page = api.get_room_messages(args.room_id, &query).await?;
@@ -1331,7 +1651,12 @@ async fn handle_history(url: &str, args: HistoryArgs, fmt: OutputFormat) -> Resu
             if page.has_more
                 && let Some(ref cur) = page.next_cursor
             {
-                println!("--- more available: --before {cur} ---");
+                let cursor_flag = if args.after.is_some() {
+                    "--after"
+                } else {
+                    "--before"
+                };
+                println!("--- more available: {cursor_flag} {cur} ---");
             }
         }
         OutputFormat::Jsonl => {
@@ -1362,6 +1687,11 @@ async fn handle_msg(url: &str, args: MsgArgs, fmt: OutputFormat) -> Result<()> {
                             r.id
                         );
                     }
+                }
+            }
+            OutputFormat::Jsonl => {
+                for r in &rx {
+                    println!("{}", serde_json::to_string(r)?);
                 }
             }
             _ => print_json(&json!({ "log_id": args.log_id, "reactions": rx }), fmt),
@@ -1429,8 +1759,21 @@ async fn handle_search(url: &str, args: SearchArgs, fmt: OutputFormat) -> Result
     if let Some(u) = args.user {
         req = req.user_id(u);
     }
+    if let (Some(f), Some(t)) = (args.from_created_at, args.to_created_at)
+        && f > t
+    {
+        return Err(Error::InvalidInput(format!(
+            "--from ({f}) must be <= --to ({t})"
+        )));
+    }
     if let Some(ts) = args.types {
         req = req.types(ts.split(',').map(str::trim).filter(|s| !s.is_empty()));
+    }
+    if let Some(from) = args.from_created_at {
+        req.from_created_at = Some(from);
+    }
+    if let Some(to) = args.to_created_at {
+        req.to_created_at = Some(to);
     }
 
     let hits = api.search(&req).await?;
@@ -1461,17 +1804,41 @@ async fn handle_search(url: &str, args: SearchArgs, fmt: OutputFormat) -> Result
 
 async fn handle_doctor(url: &str, fmt: OutputFormat) -> Result<()> {
     let endpoint = IrisEndpoint::parse(url)?;
-    let api = IrisApi::new(endpoint.clone());
+    let api = IrisApi::new(endpoint.clone())
+        .with_timeout(Duration::from_secs(5))
+        .with_max_get_retries(0);
 
-    let config = api.get_config().await;
-    let status = api.process_status().await;
-    let ws_ok = tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio_tungstenite::connect_async(endpoint.ws_url()),
-    )
-    .await
-    .map(|r| r.is_ok())
-    .unwrap_or(false);
+    let cfg_probe = async {
+        match tokio::time::timeout(Duration::from_secs(5), api.get_config()).await {
+            Ok(res) => res,
+            Err(_) => Err(Error::msg("GET /config timed out after 5s")),
+        }
+    };
+    let status_probe = async {
+        match tokio::time::timeout(Duration::from_secs(5), api.process_status()).await {
+            Ok(res) => res,
+            Err(_) => Err(Error::msg("GET /process-status timed out after 5s")),
+        }
+    };
+    let ws_url = endpoint.ws_url();
+    let ws_probe = async {
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio_tungstenite::connect_async(ws_url),
+        )
+        .await
+        {
+            Ok(Ok((mut ws, _))) => {
+                let _ = tokio::time::timeout(Duration::from_secs(1), ws.close(None)).await;
+                Ok(())
+            }
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("WebSocket connect timed out after 5s".to_owned()),
+        }
+    };
+
+    let (config, status, ws_res) = tokio::join!(cfg_probe, status_probe, ws_probe);
+    let ws_ok = ws_res.is_ok();
 
     match fmt {
         OutputFormat::Text => {
@@ -1511,17 +1878,17 @@ async fn handle_doctor(url: &str, fmt: OutputFormat) -> Result<()> {
                 }
                 Err(e) => println!("  [WARN] GET /process-status {e} (older Iris server?)"),
             }
-            println!(
-                "  [{}]   WS  /ws             {}",
-                if ws_ok { "OK" } else { "FAIL" },
-                endpoint.ws_url()
-            );
+            match &ws_res {
+                Ok(()) => println!("  [OK]   WS  /ws             {ws_url}"),
+                Err(e) => println!("  [FAIL] WS  /ws             {ws_url} ({e})"),
+            }
         }
         _ => print_json(
             &json!({
                 "endpoint": endpoint.http_base(),
-                "ws_url": endpoint.ws_url(),
+                "ws_url": ws_url,
                 "ws_ok": ws_ok,
+                "ws_error": ws_res.as_ref().err(),
                 "config": config.as_ref().ok(),
                 "config_error": config.as_ref().err().map(ToString::to_string),
                 "process_status": status.as_ref().ok(),
@@ -1531,10 +1898,18 @@ async fn handle_doctor(url: &str, fmt: OutputFormat) -> Result<()> {
         ),
     }
 
-    if config.is_err() && !ws_ok {
+    if config.is_err() || !ws_ok {
+        let mut reasons = Vec::new();
+        if let Err(ref e) = config {
+            reasons.push(format!("GET /config failed: {e}"));
+        }
+        if let Err(ref e) = ws_res {
+            reasons.push(format!("WS /ws failed: {e}"));
+        }
         return Err(Error::msg(format!(
-            "Iris server at {} is unreachable",
-            endpoint.http_base()
+            "Iris doctor checks failed for {}: {}",
+            endpoint.http_base(),
+            reasons.join("; ")
         )));
     }
     Ok(())
@@ -1579,6 +1954,11 @@ fn handle_admin(db_path: &Path, action: AdminCmd, fmt: OutputFormat) -> Result<(
                         for id in &admins {
                             println!("- {id}");
                         }
+                    }
+                }
+                OutputFormat::Jsonl => {
+                    for id in &admins {
+                        println!("{}", json!({ "user_id": id }));
                     }
                 }
                 _ => print_json(&json!({ "admins": admins }), fmt),
@@ -1643,6 +2023,11 @@ fn handle_ban(db_path: &Path, action: BanCmd, fmt: OutputFormat) -> Result<()> {
                             }
                         }
                     }
+                    OutputFormat::Jsonl => {
+                        for id in &bans {
+                            println!("{}", json!({ "user_id": id }));
+                        }
+                    }
                     _ => print_json(&json!({ "bans": bans }), fmt),
                 }
             }
@@ -1664,8 +2049,12 @@ fn handle_kv(db_path: &Path, action: KvCmd, fmt: OutputFormat) -> Result<()> {
                 _ => print_json(&json!({ "key": key, "value": val }), fmt),
             }
         }
-        KvCmd::Put { key, value } => {
-            let parsed = serde_json::from_str::<Value>(&value).unwrap_or(Value::String(value));
+        KvCmd::Put { key, value, string } => {
+            let parsed = if string {
+                Value::String(value)
+            } else {
+                serde_json::from_str::<Value>(&value).unwrap_or(Value::String(value))
+            };
             kv.put(&key, &parsed)?;
             match fmt {
                 OutputFormat::Text => println!("Stored '{key}'."),
@@ -1694,6 +2083,11 @@ fn handle_kv(db_path: &Path, action: KvCmd, fmt: OutputFormat) -> Result<()> {
                 OutputFormat::Text => {
                     for k in &keys {
                         println!("{k}");
+                    }
+                }
+                OutputFormat::Jsonl => {
+                    for k in &keys {
+                        println!("{}", json!({ "key": k }));
                     }
                 }
                 _ => print_json(&json!({ "keys": keys }), fmt),
@@ -1735,7 +2129,7 @@ fn print_kv_entries(entries: &[crate::KvEntry], fmt: OutputFormat) {
     }
 }
 
-fn print_json(val: &Value, fmt: OutputFormat) {
+pub(crate) fn print_json(val: &Value, fmt: OutputFormat) {
     match fmt {
         OutputFormat::Compact | OutputFormat::Jsonl => {
             println!("{}", serde_json::to_string(val).unwrap_or_default());
@@ -1746,20 +2140,240 @@ fn print_json(val: &Value, fmt: OutputFormat) {
     }
 }
 
-fn read_dotenv_key(key: &str) -> Option<String> {
+pub(crate) fn read_dotenv_key(key: &str) -> Option<String> {
     let content = std::fs::read_to_string(".env").ok()?;
-    let prefix = format!("{key}=");
+    parse_dotenv_key(&content, key)
+}
+
+fn parse_dotenv_key(content: &str, key: &str) -> Option<String> {
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix(&prefix) {
-            let val = rest.trim().trim_matches(|c| c == '\'' || c == '"');
-            if !val.is_empty() {
-                return Some(val.to_owned());
-            }
+        let trimmed = trimmed
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let Some((k, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim() != key {
+            continue;
+        }
+        let val = parse_dotenv_value(raw_val.trim());
+        if !val.is_empty() {
+            return Some(val);
         }
     }
     None
+}
+
+fn parse_dotenv_value(val: &str) -> String {
+    if let Some(rest) = val.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                },
+                other => out.push(other),
+            }
+        }
+        return out;
+    }
+    if let Some(rest) = val.strip_prefix('\'') {
+        return rest.split('\'').next().unwrap_or("").to_owned();
+    }
+    let bytes = val.as_bytes();
+    let end = bytes
+        .iter()
+        .enumerate()
+        .find(|&(i, &b)| b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
+        .map(|(i, _)| i)
+        .unwrap_or(val.len());
+    val[..end].trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_dotenv_handles_export_quotes_and_inline_comments() {
+        let content = r#"
+# comment line
+IRIS_URL=127.0.0.1:3000 # trailing comment
+export IRIS_DB="data/my db.sqlite" # quoted with spaces
+export IRIS_SERVICE_NAME='my-bot' # single quoted
+ESCAPED="hello \"world\""
+HASH_KEEP=foo#bar
+EMPTY_COMMENT=# only comment
+"#;
+        assert_eq!(
+            parse_dotenv_key(content, "IRIS_URL").as_deref(),
+            Some("127.0.0.1:3000")
+        );
+        assert_eq!(
+            parse_dotenv_key(content, "IRIS_DB").as_deref(),
+            Some("data/my db.sqlite")
+        );
+        assert_eq!(
+            parse_dotenv_key(content, "IRIS_SERVICE_NAME").as_deref(),
+            Some("my-bot")
+        );
+        assert_eq!(
+            parse_dotenv_key(content, "ESCAPED").as_deref(),
+            Some("hello \"world\"")
+        );
+        assert_eq!(
+            parse_dotenv_key(content, "HASH_KEEP").as_deref(),
+            Some("foo#bar")
+        );
+        assert_eq!(parse_dotenv_key(content, "EMPTY_COMMENT"), None);
+    }
+
+    #[test]
+    fn clap_enforces_mutually_exclusive_flags_and_new_options() {
+        // Conflicting flags are rejected by clap
+        assert!(
+            Cli::try_parse_from(["iris-rs", "send", "--room", "1", "--room-name", "a"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["iris-rs", "history", "1", "--before", "10", "--after", "5"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["iris-rs", "msg", "1", "--prev", "1", "--reactions"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["iris-rs", "rooms", "--members", "1", "--meta", "1"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "iris-rs",
+                "init",
+                "--iris-rs-path",
+                ".",
+                "--iris-rs-version",
+                "0.1"
+            ])
+            .is_err()
+        );
+
+        // New options parse cleanly
+        let q = Cli::try_parse_from([
+            "iris-rs",
+            "query",
+            "SELECT ?, ?",
+            "42",
+            "--bind-str",
+            "-1",
+            "--bind-str",
+            "01234",
+            "--json",
+        ])
+        .expect("query --bind-str should parse");
+        assert!(q.json);
+        match q.command {
+            Commands::Query { bind, bind_str, .. } => {
+                assert_eq!(bind, vec!["42"]);
+                assert_eq!(bind_str, vec!["-1", "01234"]);
+            }
+            _ => panic!("expected Query"),
+        }
+
+        let kv = Cli::try_parse_from(["iris-rs", "kv", "put", "k", "123", "--string"])
+            .expect("kv put --string should parse");
+        match kv.command {
+            Commands::Kv {
+                action: KvCmd::Put { string, .. },
+            } => assert!(string),
+            _ => panic!("expected Kv Put"),
+        }
+
+        let hist = Cli::try_parse_from([
+            "iris-rs",
+            "history",
+            "2001",
+            "--from",
+            "1700000000",
+            "--to",
+            "1800000000",
+        ])
+        .expect("history --from/--to should parse");
+        match hist.command {
+            Commands::History(h) => {
+                assert_eq!(h.from_created_at, Some(1_700_000_000));
+                assert_eq!(h.to_created_at, Some(1_800_000_000));
+            }
+            _ => panic!("expected History"),
+        }
+
+        let cfg = Cli::try_parse_from(["iris-rs", "config", "set", "botport", "3000"])
+            .expect("config set enum should parse");
+        match cfg.command {
+            Commands::Config {
+                action: ConfigCmd::Set { key, .. },
+            } => assert_eq!(key, ConfigKey::Botport),
+            _ => panic!("expected Config Set"),
+        }
+        assert!(Cli::try_parse_from(["iris-rs", "config", "set", "bogus", "1"]).is_err());
+
+        let lst = Cli::try_parse_from(["iris-rs", "listen", "--room-id", "2001"])
+            .expect("listen --room-id should parse");
+        match lst.command {
+            Commands::Listen(l) => assert_eq!(l.room_id, Some(2001)),
+            _ => panic!("expected Listen"),
+        }
+    }
+
+    #[cfg(feature = "kakaolink")]
+    #[test]
+    fn clap_parses_kakaolink_from_and_room_type() {
+        let cli = Cli::try_parse_from([
+            "iris-rs",
+            "kakaolink",
+            "send",
+            "DevRoom",
+            "12345",
+            "--from",
+            "chatrooms",
+            "--room-type",
+            "open-multi",
+            "--app-key",
+            "OVERRIDE_KEY",
+        ])
+        .expect("kakaolink send flags should parse");
+        match cli.command {
+            Commands::Kakaolink {
+                action:
+                    KakaoLinkCmd::Send {
+                        from,
+                        room_type,
+                        app_key,
+                        origin,
+                        ..
+                    },
+            } => {
+                assert_eq!(from, KakaoLinkFromArg::Chatrooms);
+                assert_eq!(room_type, KakaoLinkRoomTypeArg::OpenMulti);
+                assert_eq!(app_key.as_deref(), Some("OVERRIDE_KEY"));
+                assert_eq!(origin, None);
+            }
+            _ => panic!("expected Kakaolink Send"),
+        }
+    }
 }

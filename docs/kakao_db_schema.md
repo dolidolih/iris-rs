@@ -173,18 +173,27 @@ erDiagram
 
 Strip OpenChat bit before switching: `base_type = type & ~16384` (or `ctx.message.base_type()`).
 
-| `base_type` | Meaning | `attachment` Highlights |
-|---|---|---|
-| `1` | Plain text | Long messages (`>= 3900` chars) have `path` → `https://dn-m.talk.kakao.com/{path}` |
-| `2` | Single photo | `url`, `w`, `h`, `mt`, `s` |
-| `3` | Video | `url`, duration/size |
-| `5` | Audio / Voice | `url` |
-| `6` / `18` | File / GIF | `name`, `size`, `url`, `expire` |
-| `12` | Contact / Shared profile | contact JSON |
-| `20` | Emoticon | emoticon pack/sound metadata |
-| `26` | Reply (`app_feed`) | `src_logId` (snowflake), `src_userId`, `src_message`, `src_type` |
-| `27` | Multi-photo list | `imageUrls: [...]` |
-| `71` | Feed / KakaoLink | `C.THL[].TH.THU` thumbnails |
+| `base_type` | `type_name` | Meaning | `attachment` Highlights |
+|---|---|---|---|
+| `1` | `text` | Plain text | Long messages (`>= 3900` chars) have `path` → `https://dn-m.talk.kakao.com/{path}` |
+| `2` | `photo` | Single photo | `url`, `w`, `h`, `mt`, `s` |
+| `3` | `video` | Video | `url`, duration/size |
+| `5` | `audio` | Audio / Voice | `url` |
+| `6` | `file` | File attachment | `name`, `size`, `url`, `expire` |
+| `7` | `contact` | Contact / card | contact metadata |
+| `11` | `photo_animation` | Animated photo | animation image metadata |
+| `12` | `contact` | Contact / Shared profile | contact JSON |
+| `16` | `long_app` | Long app message | app payload |
+| `18` | `gif` *(or file)* | GIF / KakaoTalk 26.10+ file quirk | `url` — **Quirk on KakaoTalk 26.10+**: regular file uploads may arrive with `base_type == 18` carrying `name`/`size` instead of `base_type == 6`. Use `ctx.message.is_file_attachment()` to detect both `6` and file-shaped `18`. |
+| `20` | `emoticon` | Emoticon | emoticon pack/sound metadata |
+| `23` | `talk_memo` | Talk memo / note | memo payload |
+| `25` | `app` | App message | app payload |
+| `26` | `app_feed` | Reply (`app_feed`) | `src_logId` (snowflake), `src_userId`, `src_message`, `src_type` |
+| `27` | `list` | Multi-photo list | `imageUrls: [...]` |
+| `61` | `in_link` | In-app link | link payload |
+| `71` | `feed` | Feed / KakaoLink | `C.THL[].TH.THU` thumbnails |
+| `72` | `feed_share` | Shared feed | feed share payload |
+| `93` | `current_user` | Current user action | self-generated event payload |
 
 Common `v.origin` values:
 - `MSG` — normal incoming message
@@ -208,11 +217,14 @@ ORDER BY _id DESC
 LIMIT ?
 ```
 
-### Room activity leaderboard (since epoch timestamp)
+### Room activity leaderboard (since epoch timestamp, excluding system/feed events)
 ```sql
 SELECT user_id, COUNT(*) AS msg_count, MAX(created_at) AS last_at
 FROM db1.chat_logs
-WHERE chat_id = ? AND deleted_at = 0 AND created_at >= ?
+WHERE chat_id = ?
+  AND deleted_at = 0
+  AND created_at >= ?
+  AND json_extract(v, '$.origin') IN ('MSG', 'WRITE', 'POST')
 GROUP BY user_id
 ORDER BY msg_count DESC
 LIMIT ?

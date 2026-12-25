@@ -36,14 +36,19 @@ impl EventHandler for AuditHandler {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt().with_env_filter("info").init();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
     let iris_url = std::env::var("IRIS_URL").unwrap_or_else(|_| "127.0.0.1:3000".into());
 
     let metrics = BotMetrics {
         messages_seen: Arc::new(AtomicU64::new(0)),
     };
 
-    Client::builder(&iris_url)?
+    let bot = Client::builder(&iris_url)?
         .prefix("!")
         .with_state(metrics)
         .event_handler(AuditHandler)
@@ -67,6 +72,22 @@ async fn main() -> Result<()> {
             }
             Ok(())
         })
-        .run()
-        .await
+        .on_error(|err| async move {
+            if let Error::InvalidInput(msg) = err.error.as_ref()
+                && let Some(chat) = &err.chat
+            {
+                let _ = chat.reply(msg.clone()).await;
+                return Ok(());
+            }
+            tracing::error!(
+                event = %err.event,
+                handler = %err.handler,
+                error = %err.error,
+                "handler error"
+            );
+            Ok(())
+        });
+
+    bot.validate()?;
+    bot.run().await
 }

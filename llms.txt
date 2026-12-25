@@ -1,13 +1,14 @@
 # iris-rs — AI/LLM Quick Reference
 
 `iris-rs` is an async Rust bot framework and ad-hoc CLI for **Iris** (the Android KakaoTalk DB observer / HTTP+WS bot backend, `github.com/dolidolih/Iris`).
-Its API mirrors modern Discord bot frameworks (`serenity` / `poise` / `axum`): `Client`/`Bot`, composable `Router`, `Command` + subcommand groups, quote-aware `Args`, `Middleware` + `Check`/`Guard`, interactive `ctx.ask` / `ctx.wait_for_*` collectors, shared typed `State`, SQLite `KvStore`, KakaoLink v4.0, and an offline `TestApp` harness.
+Its API mirrors modern Discord bot frameworks (`serenity` / `poise` / `axum`): `Client`/`Bot`, composable `Router`, `Command` + subcommand groups, quote-aware `Args`, `Middleware` + `Check`/`Guard`, interactive `ctx.ask` / `ctx.wait_for_*` collectors, shared typed `State`, typed `KakaoDb` (`ctx.db()`), SQLite `KvStore` (with `*_async` wrappers), built-in webhook receiver (`serve_webhook`), KakaoLink v4.0, and an offline `TestApp` harness.
 
 ---
 
 ## 1. Crate Import & Core Pattern
 
 ```rust
+use std::time::Duration;
 use iris_rs::prelude::*;
 ```
 
@@ -26,9 +27,7 @@ use iris_rs::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let iris_url = std::env::var("IRIS_URL").unwrap_or_else(|_| "127.0.0.1:3000".into());
-
-    Client::builder(&iris_url)?
+    let bot = Client::from_env()?
         .prefix("!")
         .middleware(Middleware::logger())
         .check(Check::is_not_banned())
@@ -37,8 +36,17 @@ async fn main() -> Result<()> {
             Ok(())
         })
         .with_help_aliases(["help", "도움말"])
-        .run()
-        .await
+        .on_error(|err| async move {
+            if let Error::InvalidInput(msg) = err.error.as_ref()
+                && let Some(chat) = &err.chat
+            {
+                let _ = chat.reply(msg.clone()).await;
+            }
+            Ok(())
+        });
+
+    bot.validate()?;
+    bot.run().await
 }
 ```
 
@@ -49,9 +57,10 @@ async fn main() -> Result<()> {
 You are NOT locked into one structure. Pick whichever fits the user's request:
 1. **Single-file quick bot**: `Client::builder(url)?.prefix("!").on_command(...).run().await`
 2. **Modular routers (`axum` / Discord Cog style)**: split features into `Router::named("weather")`, compose with `.merge(weather::router())`
-3. **Serenity-style struct handler**: `impl EventHandler for MyBot { ... }` + `.event_handler(MyBot)`
-4. **Pure HTTP client**: `IrisApi::from_url(url)?` (no WebSocket loop needed)
-5. **Ad-hoc CLI / shell scripting**: `iris-rs send`, `iris-rs listen --exec`, `iris-rs history`, `iris-rs search`, `iris-rs query`
+3. **Serenity-style struct handler**: `use iris_rs::guard::BoxFuture; impl EventHandler for MyBot { fn on_message(&self, ctx: ChatContext) -> BoxFuture<'_, Result<()>> { Box::pin(async move { Ok(()) }) } }` + `.event_handler(MyBot)`
+4. **HTTP webhook bot**: `bot.serve_webhook("0.0.0.0:8080").await` (or `bot.handle_webhook_json(body).await` inside your own HTTP server)
+5. **Pure HTTP client**: `IrisApi::from_url(url)?` (no WebSocket loop needed)
+6. **Ad-hoc CLI / shell scripting**: `iris-rs send`, `iris-rs listen --exec`, `iris-rs history`, `iris-rs search`, `iris-rs query`
 
 ---
 
@@ -63,9 +72,9 @@ let todo_cmd = Command::group("todo")
     .subcommand(
         Command::new("add", |ctx| async move {
             let item = ctx.require_param()?;
-            let mut items: Vec<String> = ctx.kv().get("todos")?.unwrap_or_default();
+            let mut items: Vec<String> = ctx.kv().get_async("todos").await?.unwrap_or_default();
             items.push(item.to_string());
-            ctx.kv().put("todos", &items)?;
+            ctx.kv().put_async("todos", &items).await?;
             ctx.reply(format!("추가됨: {item}")).await?;
             Ok(())
         })
@@ -86,17 +95,22 @@ let todo_cmd = Command::group("todo")
 
 Quote-aware `Args` methods:
 - `args.next_str() -> Option<String>`
-- `args.require_str("name") -> Result<String>`
+- `args.require_str("name") -> Result<String>` (returns `Error::InvalidInput`)
 - `args.next::<T>() -> Result<Option<T>>` (any `FromStr`)
-- `args.require::<T>("name") -> Result<T>`
+- `args.require::<T>("name") -> Result<T>` (returns `Error::InvalidInput`)
 - `args.rest() -> &str` (automatically excludes flags/options removed via `take_flag`/`take_option`)
 - `args.take_flag("--verbose") -> bool`
 - `args.take_option("--room") -> Option<String>` (supports `--room="dev team"` embedded quotes)
 - Prefix note: when `.prefix("!")` is set, bare words without `!` do NOT trigger commands unless a command opts in via `.no_prefix()`. Multiline inputs (`!cmd\nbody`) are parsed automatically.
+- `Error::InvalidInput` note: `ctx.require_param()?` and `args.require::<T>()?` return `Error::InvalidInput(msg)`. Reply `msg` inside `.on_error(...)` so users see friendly usage errors in chat!
 
 ---
 
 ## 5. Checks (`Guard` / `Check`) & Middleware
+
+```rust
+use std::time::Duration;
+```
 
 Built-in `Check` (alias for `Guard`):
 - `Check::has_param()` / `Check::has_param_or_reply("사용법: ...")`
@@ -108,7 +122,7 @@ Built-in `Check` (alias for `Guard`):
 - `Check::in_rooms([id1, id2])` / `Check::exclude_rooms([id])`
 - `Check::room_type("MultiChat")`
 - `Check::cooldown_per_user(Duration)` / `Check::cooldown_per_user_or_reply(Duration, "...")`
-- `Check::cooldown_per_room(Duration)`
+- `Check::cooldown_per_room(Duration)` / `Check::cooldown_per_room_or_reply(Duration, "...")`
 - `Check::predicate("name", |ctx| ...)` / `Check::custom("name", |ctx| async move { ... })`
 
 Built-in `Middleware`:
@@ -121,6 +135,8 @@ Built-in `Middleware`:
 ## 6. Interactive Conversations (`wait_for` / `ask`)
 
 ```rust
+use std::time::Duration;
+
 async fn quiz(ctx: ChatContext) -> Result<()> {
     if let Some(reply) = ctx.ask("한국의 수도는? (15초)", Duration::from_secs(15)).await? {
         if reply.text().trim() == "서울" {
@@ -152,16 +168,15 @@ Also: `ctx.wait_for_event(timeout, pred)` (any `EventKind`), `ctx.wait_for_messa
 
 ---
 
-## 8. Context Inspection & Iris v0.36 APIs
+## 8. Context Inspection, `ctx.db()` & Iris v0.36 APIs
 
 On `ChatContext`:
-- `ctx.room.id`, `ctx.room.name`, `ctx.room.room_type().await`, `ctx.room.members().await`, `ctx.room.messages(&query).await`
-- `ctx.sender.id`, `ctx.sender_name()`, `ctx.sender.name().await`, `ctx.sender.member_type().await`, `ctx.sender.avatar().url().await`, `ctx.sender.avatar().bytes().await`
-- `ctx.message.id`, `ctx.message.msg`, `ctx.message.msg_type`, `ctx.message.base_type()`, `ctx.message.is_openchat()`, `ctx.message.type_name()`, `ctx.message.is_reply()`, `ctx.message.image_urls()`, `ctx.message.image`
-- `ctx.get_source().await?` (replied-to message)
-- `ctx.get_previous_chat(n).await?` / `ctx.get_next_chat(n).await?`
-- `ctx.get_reactions().await?` / `ctx.get_deleted_recovery().await?`
-- `ctx.kv()` (`KvStore` — SQLite `iris.db`), `ctx.state::<T>()?`, `ctx.api()` (`IrisApi`)
+- Text / Command / Args: `ctx.text()`, `ctx.command()`, `ctx.param()`, `ctx.require_param()?`, `ctx.args()`, `ctx.is_from_bot()`, `ctx.is_admin()?`, `ctx.is_banned()?`
+- Room: `ctx.room.id`, `ctx.room.name`, `ctx.room.room_type().await`, `ctx.room.members().await`, `ctx.room.meta().await`, `ctx.room.links().await`, `ctx.room.messages(&query).await`
+- Sender: `ctx.sender.id`, `ctx.sender_name()`, `ctx.sender.name().await`, `ctx.sender.member_type().await`, `ctx.sender.avatar().url().await`, `ctx.sender.avatar().bytes().await`
+- Message: `ctx.message.id`, `ctx.message.msg`, `ctx.message.msg_type`, `ctx.message.base_type()`, `ctx.message.is_openchat()`, `ctx.message.type_name()`, `ctx.message.is_reply()`, `ctx.message.is_thread()`, `ctx.message.src_log_id()`, `ctx.message.is_file_attachment()`, `ctx.message.image_urls()`, `ctx.message.image` (`ChatImage::download_all().await?`)
+- History / Meta: `ctx.get_source().await?` (replied-to message), `ctx.get_previous_chat(n).await?`, `ctx.get_next_chat(n).await?`, `ctx.get_reactions().await?`, `ctx.get_deleted_recovery().await?`
+- Stores & Clients: `ctx.db()` (`KakaoDb` typed SQL facade), `ctx.kv()` (`KvStore` — prefer `get_async`/`put_async`/`delete_async`/`is_admin_async`), `ctx.state::<T>()?`, `ctx.try_state::<T>()`, `ctx.api()` (`IrisApi`)
 
 On `IrisApi`:
 - `reply`, `reply_images`, `reply_media`
@@ -174,30 +189,47 @@ On `IrisApi`:
 
 ---
 
-## 9. Shared State, Scheduler, Webhook, Introspection & KakaoLink
+## 9. Lifecycle, State, Scheduler, Webhook, Introspection & KakaoLink
 
 ```rust
-let bot = Client::builder(&iris_url)?
-    .with_state(reqwest::Client::new())
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::Duration;
+
+let bot = Client::from_env()?           // or Client::builder(&iris_url)?
+    .prefixes(["!", "/"])
+    .kv_path("iris.db")?                // or .in_memory_kv()?
+    .with_state(Arc::new(AtomicU64::new(0)))
     .http_timeout(Duration::from_secs(15))
     .max_download_bytes(25 * 1024 * 1024)
     .max_get_retries(2)
-    .on_ready(|app| async move { Ok(()) })      // fires once on initial connect
-    .on_reconnect(|app| async move { Ok(()) })  // fires on subsequent reconnects
+    .on_ready(|app| async move { Ok(()) })          // fires once on initial connect
+    .on_reconnect(|app| async move { Ok(()) })      // fires on subsequent reconnects
+    .on_new_member(|ctx| async move { Ok(()) })     // also on_del_member, on_deleted
+    .on_prefix("공지:", |ctx| async move { Ok(()) }) // also on_regex(r"^!roll (\d+)$", ...)
+    .on_error(|err| async move {
+        if let Error::InvalidInput(msg) = err.error.as_ref()
+            && let Some(chat) = &err.chat
+        {
+            let _ = chat.reply(msg.clone()).await;
+        }
+        Ok(())
+    })
     .every("hourly-ping", Duration::from_secs(3600), |app| async move {
         app.send_text(123456789, "정시 알림!").await?;
         Ok(())
-    });
+    }); // or .every_immediate(...)
 
 bot.validate()?;                        // detect duplicate command/alias/help collisions
 let manifest = bot.manifest_json();     // structured JSON manifest for AI introspection
-// Run via WebSocket (`bot.run().await`) OR Iris HTTP webhook (`bot.serve_webhook("0.0.0.0:8080").await`)
+// Run via WebSocket (`bot.run().await`)
+// OR Iris HTTP webhook (`bot.serve_webhook("0.0.0.0:8080").await` / `bot.handle_webhook_json(raw).await`)
 // Non-blocking SQLite KV wrappers: `ctx.kv().get_async(...)`, `put_async(...)`, `is_admin_async(...)`
 ```
 
 KakaoLink (feature `kakaolink`, enabled by default):
 ```rust
-let link = IrisLink::from_kv(&iris_url, bot.kv_store())?; // or IrisLink::new(&iris_url, app_key, origin)?
+let link = IrisLink::from_kv(&iris_url, bot.ensure_kv()?)?; // or IrisLink::new(&iris_url, app_key, origin)?
 link.send_simple("내 채팅방", 12345, serde_json::json!({"key": "value"})).await?;
 ```
 
@@ -208,40 +240,66 @@ link.send_simple("내 채팅방", 12345, serde_json::json!({"key": "value"})).aw
 Always verify new features with `cargo test` using `iris_rs::testing::{TestApp, TestMessage}`:
 
 ```rust
+use std::time::Duration;
+use iris_rs::prelude::*;
+use iris_rs::testing::{MockRoom, TestApp, TestMessage};
+
 #[tokio::test]
 async fn test_my_bot() -> Result<()> {
-    let app = TestApp::new(build_bot("127.0.0.1:3000")?).await?;
+    let client = build_bot("127.0.0.1:3000")?;
+    client.validate()?;
+
+    let app = TestApp::new(client).await?;
     let replies = app.send_message("!ping").await?;
     assert_eq!(replies.texts(), vec!["pong!"]);
 
-    // Test admin command
+    // Seed users, rooms, chats, OpenChat roles, bans, or raw SQL mocks
     app.add_admin(42)?;
-    let replies = app.send(TestMessage::new("!admin-only").from(42, "Admin")).await?;
+    app.ban_user(77)?;
+    app.server().seed_room(MockRoom { id: 3001, name: "Dev".into(), room_type: "OM".into(), members: vec![42] });
+    app.server().seed_room_member_type(3001, 42, "HOST");
+    app.server().mock_query("FROM db1.chat_logs", vec![]);
+
+    let replies = app
+        .send(TestMessage::new("!admin-only").from(42, "Admin").in_room(3001, "Dev"))
+        .await?;
     assert!(!replies.is_empty());
+
+    // Multi-turn `ctx.ask(...)` testing via `app.spawn` + `wait_for_replies`
+    let handle = app.spawn(TestMessage::new("!퀴즈").from(1001, "Alice"));
+    let prompts = app.wait_for_replies(1, Duration::from_secs(2)).await;
+    assert_eq!(prompts.len(), 1);
+    let _ = app.send(TestMessage::new("서울").from(1001, "Alice")).await?;
+    handle.await.unwrap()?;
     Ok(())
 }
 ```
+Also: `TestApp::with_existing_kv(bot)` (preserves custom `KvStore`), `TestMessage::as_reply_to(src_id, src_msg)`, `TestMessage::as_thread_reply_to(src_id, src_msg)`, `TestMessage::with_origin("NEWMEM")`, `app.server().seed_user(...)`, `app.server().seed_chat(...)`.
 
 ---
 
 ## 11. Ad-Hoc `iris-rs` CLI Quick Reference
 
-All commands honor `--url <IRIS_URL>` (or `IRIS_URL` / `.env`) and `--json` / `--format <text|json|jsonl|compact>`.
+All commands honor `--url <IRIS_URL>` (`IRIS_URL` / `.env`), `--db <PATH>` (`IRIS_DB` / `.env`), `--quiet`, and `--json` / `--format <text|json|jsonl|compact>`. When JSON output is active, errors are emitted as `{"error":"..."}` to stderr.
 
-- `iris-rs doctor` — Check Iris daemon status, WS connectivity, `bot_id_resolved`, SQLCipher
-- `iris-rs rooms [--limit 30] [--search "개발"] [--members <room_id>]`
-- `iris-rs send <room_id> "안녕"` or `echo "hi" | iris-rs send --room-name "개발팀" --image pic.png`
-- `iris-rs listen [--format jsonl] [--room <id|name>] [--origin MSG] [--match <regex>] [--count N] [--exec '<sh>'] [--exec-concurrency 8]`
-  - `--exec` runs asynchronously (never blocking WS Ping/Pong) and injects: `IRIS_ROOM_ID`, `IRIS_ROOM_NAME`, `IRIS_SENDER_ID`, `IRIS_SENDER_NAME`, `IRIS_MSG`, `IRIS_MSG_ID`, `IRIS_ORIGIN`, `IRIS_EVENT_JSON`
-- `iris-rs history <room_id> [--limit 20] [--before <id>] [--user <uid>] [--types text,photo]`
-- `iris-rs msg <log_id> [--prev 1 | --next 1 | --reactions | --deleted]`
-- `iris-rs search "키워드" [--room <room_id>] [--limit 20]`
-- `iris-rs query "SELECT id, name FROM chat_rooms LIMIT 5"`
-- `iris-rs kakaolink config <app_key> <origin>` / `iris-rs kakaolink send "방이름" 12345 --args '{"k":"v"}'`
-- `iris-rs config get` / `iris-rs config set <key> <value>`
-- `iris-rs admin add|del|list`, `iris-rs ban add|del|list`, `iris-rs kv get|put|del|list|search`
-- `iris-rs init [dir] [--template modular|minimal] [--iris-rs-version 0.1]`
-- `iris-rs service create|start|stop|restart|status`
+- `iris-rs doctor` — Concurrent `/config`, `/process-status`, and WS probes (5s timeout; exits non-zero if `/config` or WS fails)
+- `iris-rs rooms [--limit 30] [--search "개발"] [--members <id> | --meta <id> | --links <id>]` (`--members` supports true JSONL)
+- `iris-rs user <user_id>` — Inspect a user's profile & display name
+- `iris-rs send <room_id> "안녕"` or `echo "hi" | iris-rs send --room-name "개발팀" --image pic.png` (`--room` / `--room-name`, `--thread`, `--image`, `--media`; piped stdin works alongside `--image`/`--media`; ambiguous `--room-name` lists candidates)
+- `iris-rs listen [--format jsonl] [--room <id|name>] [--room-id <id>] [--origin MSG] [--type text] [--match <regex>] [--count N] [--exec '<sh>'] [--exec-concurrency 8] [--no-reconnect]`
+  - `--exec` runs with bounded concurrency (never blocking WS Ping/Pong) and injects: `IRIS_URL`, `IRIS_ROOM_ID`, `IRIS_ROOM_NAME`, `IRIS_SENDER_ID`, `IRIS_SENDER_NAME`, `IRIS_MSG`, `IRIS_MSG_ID`, `IRIS_ORIGIN`, `IRIS_TYPE`, `IRIS_EVENT_JSON`
+- `iris-rs history <room_id> [--limit 20] [--before <id> | --after <id> | --around <id>] [--user <uid>] [--types text,photo] [--from <epoch>] [--to <epoch>]`
+- `iris-rs msg <log_id> [--prev N | --next N | --reactions | --deleted]` (`--reactions` supports true JSONL)
+- `iris-rs search "키워드" [--room <room_id>] [--user <uid>] [--types text] [--from <epoch>] [--to <epoch>] [--limit 20]`
+- `iris-rs query "<SQL>" [bind...] [--bind-str <val>]` (`--bind-str` is repeatable and forces SQL string binding without i64 coercion)
+- `iris-rs decrypt <enc> <b64_ciphertext> [--user-id <uid>]`
+- `iris-rs kakaolink config <app_key> <origin>` / `iris-rs kakaolink send "방이름" 12345 [--args '{"k":"v"}'] [--contains] [--from all|friends|chatrooms] [--room-type all|open-multi|multi|direct] [--app-key <k>] [--origin <o>]`
+- `iris-rs config get` / `iris-rs config set <endpoint|botname|dbrate|sendrate|botport|types|extension|systemevents> <value>`
+- `iris-rs daemon <stop|restart>`
+- `iris-rs purge-logs --days <N> --yes` (destructive; requires positive finite `--days` and `--yes`)
+- `iris-rs admin add|del|list`, `iris-rs ban add|del|list [user_id]`, `iris-rs kv get|put [--string]|del|list|search|search-key|search-json` (lists support true JSONL)
+- `iris-rs init [dir] [--template modular|minimal] [--iris-url <url>] [--iris-rs-path <path> | --iris-rs-version <ver>] [--force]` (scaffolded binary supports `--validate` and `--manifest`)
+- `iris-rs service create [--endpoint <url>] [--name <svc>] [--user <user>] [--binary <bin>] [--env-file <.env>] [--working-dir <dir>] [--enable] [--dry-run]` (supports `--json` with `--dry-run`) | `start|stop|restart|status [name]`
 - `iris-rs schema [--live] [--table db1.chat_logs]` — Print KakaoTalk 26.10+ DB schema cheatsheet or introspect live DB tables/columns
 - `iris-rs llms` — Print this reference
 
@@ -275,4 +333,3 @@ Full reference: `docs/kakao_db_schema.md` (or run `iris-rs schema` / `iris-rs sc
 - `ctx.db().log_meta(room_id, log_id).await?` / `ctx.db().room_message_stats(room_id, since_epoch, limit).await?`
 - Live introspection: `ctx.db().attached_databases().await?`, `ctx.db().tables("db1").await?`, `ctx.db().table_columns("db1", "chat_logs").await?`
 - Constants: `iris_rs::db::tables::*` & `iris_rs::db::cols::*`
-

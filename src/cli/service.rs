@@ -1,13 +1,16 @@
 //! Systemd service unit generation and lifecycle management (`iris-rs service ...`).
 //!
 //! Supports both interactive prompts and fully non-interactive flags (`--dry-run`, `--endpoint`,
-//! `--name`, `--binary`, `--env-file`) so AI agents and scripts never hang on stdin.
+//! `--name`, `--binary`, `--env-file`, `--user`) so AI agents and scripts never hang on stdin.
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use serde_json::json;
+
+use super::{OutputFormat, print_json, read_dotenv_key};
 use crate::error::{Error, Result};
 
 pub const DEFAULT_SERVICE_NAME: &str = "iris-rs.service";
@@ -15,32 +18,56 @@ pub const DEFAULT_SERVICE_NAME: &str = "iris-rs.service";
 pub struct ServiceCreateOptions {
     pub endpoint: Option<String>,
     pub name: Option<String>,
+    pub user: Option<String>,
     pub binary: Option<PathBuf>,
     pub env_file: Option<PathBuf>,
     pub working_dir: Option<PathBuf>,
     pub enable: bool,
     pub dry_run: bool,
+    pub format: OutputFormat,
 }
 
-fn ensure_single_line(field: &str, value: &str) -> Result<()> {
-    if value.contains('\n') || value.contains('\r') || value.contains('\0') {
+fn ensure_no_control_chars(field: &str, value: &str) -> Result<()> {
+    if value.chars().any(char::is_control) {
         return Err(Error::InvalidInput(format!(
-            "systemd field '{field}' must not contain newline or NUL characters"
+            "systemd field '{field}' must not contain control characters"
         )));
     }
     Ok(())
 }
 
-/// Quote a systemd unit argument if it contains whitespace or quotes.
-fn quote_systemd_arg(value: &str) -> String {
-    if value
+/// Escape literal `%` characters as `%%` so systemd does not treat them as unit specifiers.
+fn escape_systemd_specifiers(value: &str) -> String {
+    value.replace('%', "%%")
+}
+
+/// Quote a systemd `ExecStart=` argument only when needed (and escape `%` as `%%`).
+fn quote_systemd_exec_arg(value: &str) -> String {
+    let spec_escaped = escape_systemd_specifiers(value);
+    if spec_escaped
         .chars()
-        .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+        .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\')
     {
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped = spec_escaped.replace('\\', "\\\\").replace('"', "\\\"");
         format!("\"{escaped}\"")
     } else {
-        value.to_owned()
+        spec_escaped
+    }
+}
+
+/// Format a systemd `Environment=` directive cleanly, quoting the entire `KEY=VALUE` pair
+/// when `VALUE` contains whitespace, quotes, or backslashes, and escaping `%` as `%%`.
+fn format_systemd_env(key: &str, value: &str) -> String {
+    let spec_escaped = escape_systemd_specifiers(value);
+    let pair = format!("{key}={spec_escaped}");
+    if spec_escaped
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\')
+    {
+        let escaped = pair.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("Environment=\"{escaped}\"")
+    } else {
+        format!("Environment={pair}")
     }
 }
 
@@ -74,16 +101,32 @@ pub fn render_unit_file(
     let env_s = env_file.to_string_lossy();
     let bin_s = binary.to_string_lossy();
 
-    ensure_single_line("User", user)?;
-    ensure_single_line("WorkingDirectory", &cwd_s)?;
-    ensure_single_line("EnvironmentFile", &env_s)?;
-    ensure_single_line("ExecStart binary", &bin_s)?;
-    ensure_single_line("IRIS_URL", endpoint)?;
+    ensure_no_control_chars("User", user)?;
+    ensure_no_control_chars("WorkingDirectory", &cwd_s)?;
+    ensure_no_control_chars("EnvironmentFile", &env_s)?;
+    ensure_no_control_chars("ExecStart binary", &bin_s)?;
+    ensure_no_control_chars("IRIS_URL", endpoint)?;
 
-    let env_spec = quote_systemd_arg(&format!("-{env_s}"));
-    let cwd_q = quote_systemd_arg(&cwd_s);
-    let bin_q = quote_systemd_arg(&bin_s);
-    let ep_q = quote_systemd_arg(endpoint);
+    if user.is_empty() || user.chars().any(char::is_whitespace) {
+        return Err(Error::InvalidInput(format!(
+            "systemd field 'User' must be non-empty and contain no whitespace (got '{user}')"
+        )));
+    }
+    if bin_s.is_empty() {
+        return Err(Error::InvalidInput(
+            "systemd field 'ExecStart binary' must not be empty".into(),
+        ));
+    }
+
+    // Systemd parses `WorkingDirectory=` and `EnvironmentFile=-...` literally without shell quotes
+    // (wrapping `"-/path"` in quotes is rejected by systemd as non-absolute), while `%` still
+    // expands unit specifiers and must be escaped as `%%`.
+    let user_esc = escape_systemd_specifiers(user);
+    let cwd_esc = escape_systemd_specifiers(&cwd_s);
+    let env_esc = escape_systemd_specifiers(&env_s);
+    let env_line = format_systemd_env("IRIS_URL", endpoint);
+    let bin_q = quote_systemd_exec_arg(&bin_s);
+    let ep_q = quote_systemd_exec_arg(endpoint);
 
     Ok(format!(
         r#"# Generated by iris-rs
@@ -92,10 +135,10 @@ Description=Iris Rust Bot Service
 After=network.target
 
 [Service]
-User={user}
-WorkingDirectory={cwd_q}
-EnvironmentFile={env_spec}
-Environment=IRIS_URL={ep_q}
+User={user_esc}
+WorkingDirectory={cwd_esc}
+EnvironmentFile=-{env_esc}
+{env_line}
 ExecStart={bin_q} {ep_q}
 Restart=always
 RestartSec=3s
@@ -137,16 +180,34 @@ pub fn handle_create(opts: ServiceCreateOptions) -> Result<()> {
     );
     let binary = opts.binary.unwrap_or(default_bin);
     let env_file = opts.env_file.unwrap_or_else(|| cwd.join(".env"));
-    let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
+    let user = match opts.user {
+        Some(u) if !u.trim().is_empty() => u,
+        _ => std::env::var("USER").unwrap_or_else(|_| "root".into()),
+    };
 
     let content = render_unit_file(&user, &cwd, &env_file, &binary, &endpoint)?;
+    let dest = PathBuf::from("/etc/systemd/system").join(&service_name);
 
     if opts.dry_run {
-        println!("{content}");
+        match opts.format {
+            OutputFormat::Text => println!("{content}"),
+            fmt => print_json(
+                &json!({
+                    "service_name": service_name,
+                    "dest": dest,
+                    "user": user,
+                    "working_dir": cwd,
+                    "env_file": env_file,
+                    "binary": binary,
+                    "endpoint": endpoint,
+                    "dry_run": true,
+                    "unit": content,
+                }),
+                fmt,
+            ),
+        }
         return Ok(());
     }
-
-    let dest = PathBuf::from("/etc/systemd/system").join(&service_name);
 
     println!("Generated unit file:\n{content}");
     println!("Installing to {} via sudo tee...", dest.display());
@@ -187,6 +248,18 @@ pub fn handle_action(action: &str, service_name: Option<String>) -> Result<()> {
         .or_else(resolve_service_name_from_env)
         .unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_owned());
     let name = validate_service_name(&raw_name)?;
+
+    if action == "status" {
+        // `systemctl status` is read-only (no sudo required) and exits with code 3 when inactive.
+        let status = Command::new("systemctl").args(["status", &name]).status()?;
+        if status.success() || status.code() == Some(3) {
+            return Ok(());
+        }
+        return Err(Error::msg(format!(
+            "`systemctl status {name}` exited with {status}"
+        )));
+    }
+
     run_systemctl(&[action, &name])
 }
 
@@ -197,18 +270,7 @@ pub fn resolve_service_name_from_env() -> Option<String> {
             return Some(normalize_service_name(trimmed));
         }
     }
-    let env_path = Path::new(".env");
-    let content = fs::read_to_string(env_path).ok()?;
-    for line in content.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("IRIS_SERVICE_NAME=") {
-            let val = rest.trim().trim_matches(|c| c == '\'' || c == '"');
-            if !val.is_empty() {
-                return Some(normalize_service_name(val));
-            }
-        }
-    }
-    None
+    read_dotenv_key("IRIS_SERVICE_NAME").map(|val| normalize_service_name(&val))
 }
 
 fn normalize_service_name(name: &str) -> String {
@@ -245,5 +307,85 @@ fn prompt(label: &str, default: Option<&str>) -> Result<String> {
             .ok_or_else(|| Error::InvalidInput(format!("{label} is required")))
     } else {
         Ok(trimmed.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_unit_handles_spaces_and_percent_specifiers_safely() {
+        let unit = render_unit_file(
+            "botuser",
+            Path::new("/opt/my bot/dir%1"),
+            Path::new("/opt/my bot/.env%2"),
+            Path::new("/opt/my bot/bin/iris%bot"),
+            "http://127.0.0.1:3000/my path/%20",
+        )
+        .expect("unit should render");
+
+        assert!(unit.contains("User=botuser\n"));
+        assert!(unit.contains("WorkingDirectory=/opt/my bot/dir%%1\n"));
+        assert!(unit.contains("EnvironmentFile=-/opt/my bot/.env%%2\n"));
+        assert!(unit.contains("Environment=\"IRIS_URL=http://127.0.0.1:3000/my path/%%20\"\n"));
+        assert!(unit.contains(
+            "ExecStart=\"/opt/my bot/bin/iris%%bot\" \"http://127.0.0.1:3000/my path/%%20\"\n"
+        ));
+    }
+
+    #[test]
+    fn render_unit_keeps_simple_values_clean() {
+        let unit = render_unit_file(
+            "alice",
+            Path::new("/srv/bot"),
+            Path::new("/srv/bot/.env"),
+            Path::new("/srv/bot/target/release/bot"),
+            "127.0.0.1:3000",
+        )
+        .expect("unit should render");
+
+        assert!(unit.contains("WorkingDirectory=/srv/bot\n"));
+        assert!(unit.contains("EnvironmentFile=-/srv/bot/.env\n"));
+        assert!(unit.contains("Environment=IRIS_URL=127.0.0.1:3000\n"));
+        assert!(unit.contains("ExecStart=/srv/bot/target/release/bot 127.0.0.1:3000\n"));
+    }
+
+    #[test]
+    fn render_unit_escapes_quotes_and_backslashes_in_env() {
+        let unit = render_unit_file(
+            "alice",
+            Path::new("/srv/bot"),
+            Path::new("/srv/bot/.env"),
+            Path::new("/srv/bot/bot"),
+            r#"http://host/a"b\c%d"#,
+        )
+        .expect("unit should render");
+
+        assert!(unit.contains("Environment=\"IRIS_URL=http://host/a\\\"b\\\\c%%d\"\n"));
+    }
+
+    #[test]
+    fn render_unit_rejects_control_chars_and_invalid_user() {
+        assert!(
+            render_unit_file(
+                "alice",
+                Path::new("/srv/bot\nExecStart=/bin/evil"),
+                Path::new("/srv/bot/.env"),
+                Path::new("/srv/bot/bot"),
+                "127.0.0.1:3000",
+            )
+            .is_err()
+        );
+        assert!(
+            render_unit_file(
+                "bad user",
+                Path::new("/srv/bot"),
+                Path::new("/srv/bot/.env"),
+                Path::new("/srv/bot/bot"),
+                "127.0.0.1:3000",
+            )
+            .is_err()
+        );
     }
 }

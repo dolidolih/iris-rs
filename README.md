@@ -10,10 +10,10 @@
 
 - **Discord-style Ergonomics AI Already Knows**: `Client` / `Bot` builder, `.prefix("!")`, composable `Router`s, subcommand groups (`Command::group`), quote-aware typed `Args`, async `Middleware`, declarative `Check` / `Guard` pre-conditions, interactive `ctx.ask(...)` / `ctx.wait_for_*` collectors, optional `EventHandler` trait, and fluent `Reply` / `MessageBuilder` (with KakaoTalk `"전체보기"` fold).
 - **Zero Borrow-Checker Friction**: Every handler receives an owned, cheap-to-`Clone` `ChatContext` (`Send + Sync + 'static`) and returns a concrete `iris_rs::Result<()>` with `?` support across HTTP, JSON, SQLite, I/O, Regex, and KakaoLink.
-- **Full Iris Server Coverage (Classic + v0.36+)**: WebSocket streaming with Ping/Pong keepalive, exponential-backoff reconnect, graceful shutdown draining, and built-in HTTP webhook receiver (`serve_webhook`), `/reply` (text, images, video, audio, files, threads), `/query` (single & bulk), `/decrypt`, `/aot`, `/rooms`, `/room/*`, `/user/*`, `/reactions/*`, `/chat/*` (history, prev/next, deleted recovery, purge), `/search` (SQLCipher full-text search), `/config/*`, `/process-status`, command validation (`validate()`), AI JSON manifest introspection (`manifest_json()`), plus full async **KakaoLink v4.0**.
+- **Full Iris Server Coverage (Classic + v0.36+)**: WebSocket streaming with Ping/Pong keepalive, exponential-backoff reconnect, graceful shutdown draining, built-in HTTP webhook receiver (`serve_webhook`), typed `ctx.db()` (`KakaoDb` auto-decryption safe queries), `/reply` (text, images, video, audio, files, threads), `/query` (single & bulk), `/decrypt`, `/aot`, `/rooms`, `/room/*`, `/user/*`, `/reactions/*`, `/chat/*` (history, prev/next, deleted recovery, purge), `/search` (SQLCipher full-text search), `/config/*`, `/process-status`, command validation (`validate()`), AI JSON manifest introspection (`manifest_json()`), plus full async **KakaoLink v4.0**.
 - **Offline Testing (`TestApp` & `MockIrisServer`)**: AI agents can compile **and verify** every command, guard, subcommand, KV mutation, and interactive conversation with `cargo test` — no rooted Android device required.
 - **Supercharged Ad-hoc CLI (`iris-rs`)**: Send messages/images (with stdin & `--room-name`), stream live `/ws` events as JSONL or run shell hooks (`--exec`), search history, query SQL, send KakaoLinks, inspect `iris.db`, run `iris-rs doctor`, scaffold projects (`iris-rs init`), and dump LLM docs (`iris-rs llms`).
-- **`iris.db` Compatible**: Uses the exact same SQLite `kv_pairs` schema (`admin`, `ban`, `kakaolink_config`) as `irispy-client`'s `PyKV`.
+- **`iris.db` Compatible**: Uses the exact same SQLite `kv_pairs` schema (`admin`, `ban`, `kakaolink_config`) as `irispy-client`'s `PyKV`, with non-blocking `*_async` wrappers for async handlers.
 
 ---
 
@@ -26,7 +26,7 @@ use iris_rs::prelude::*;
 async fn main() -> Result<()> {
     let iris_url = std::env::var("IRIS_URL").unwrap_or_else(|_| "127.0.0.1:3000".into());
 
-    Client::builder(&iris_url)?
+    let bot = Client::builder(&iris_url)?
         .prefix("!")
         .middleware(Middleware::logger())
         .check(Check::is_not_banned())
@@ -40,9 +40,10 @@ async fn main() -> Result<()> {
                 .subcommand(
                     Command::new("add", |ctx| async move {
                         let item = ctx.require_param()?;
-                        let mut todos: Vec<String> = ctx.kv().get("todos")?.unwrap_or_default();
+                        let mut todos: Vec<String> =
+                            ctx.kv().get_async("todos").await?.unwrap_or_default();
                         todos.push(item.to_string());
-                        ctx.kv().put("todos", &todos)?;
+                        ctx.kv().put_async("todos", &todos).await?;
                         ctx.reply(format!("추가됨: {item}")).await?;
                         Ok(())
                     })
@@ -50,7 +51,8 @@ async fn main() -> Result<()> {
                     .check(Check::has_param()),
                 )
                 .subcommand(Command::new("list", |ctx| async move {
-                    let todos: Vec<String> = ctx.kv().get("todos")?.unwrap_or_default();
+                    let todos: Vec<String> =
+                        ctx.kv().get_async("todos").await?.unwrap_or_default();
                     let body = if todos.is_empty() {
                         "비어 있습니다.".into()
                     } else {
@@ -66,16 +68,28 @@ async fn main() -> Result<()> {
                 })),
         )
         .with_help_aliases(["help", "도움말"])
-        .run()
-        .await
+        .on_error(|err| async move {
+            if let Error::InvalidInput(msg) = err.error.as_ref()
+                && let Some(chat) = &err.chat
+            {
+                let _ = chat.reply(msg.clone()).await;
+            }
+            Ok(())
+        });
+
+    bot.validate()?;
+    bot.run().await
 }
 ```
 
 ### Interactive Conversations (`wait_for` / `ask`, Discord-style)
 
 ```rust
+use std::time::Duration;
+use iris_rs::prelude::*;
+
 async fn quiz(ctx: ChatContext) -> Result<()> {
-    if let Some(ans) = ctx.ask("한국의 수도는? (15초)", std::time::Duration::from_secs(15)).await? {
+    if let Some(ans) = ctx.ask("한국의 수도는? (15초)", Duration::from_secs(15)).await? {
         if ans.text().trim() == "서울" {
             ctx.reply("정답입니다!").await?;
         } else {
@@ -95,7 +109,10 @@ async fn quiz(ctx: ChatContext) -> Result<()> {
 async fn test_bot() -> iris_rs::Result<()> {
     use iris_rs::testing::{TestApp, TestMessage};
 
-    let app = TestApp::new(build_bot("127.0.0.1:3000")?).await?;
+    let bot = build_bot("127.0.0.1:3000")?;
+    bot.validate()?;
+
+    let app = TestApp::new(bot).await?;
     let replies = app.send_message("!hi").await?;
     assert_eq!(replies.texts(), vec!["안녕하세요, Alice님!"]);
 
@@ -115,44 +132,50 @@ Install locally:
 cargo install --path .
 ```
 
-All commands respect `--url` / `IRIS_URL` / `.env` and support `--json` or `--format text|json|jsonl|compact`.
+All commands respect `--url` / `IRIS_URL` / `.env`, `--db` / `IRIS_DB`, and `--json` or `--format text|json|jsonl|compact` (emitting structured `{"error":"..."}` JSON on stderr when JSON output is enabled).
 
 ```bash
-# 1. Check Iris server health, bot_id_resolved, WS, and SQLCipher
+# 1. Check Iris server health, bot_id_resolved, WS, and SQLCipher (concurrent probes)
 iris-rs doctor
 
-# 2. Discover room IDs (human or JSON)
+# 2. Discover room IDs, members, metadata, or open-links (human, JSON, or JSONL)
 iris-rs rooms --limit 20
 iris-rs --json rooms --search "개발"
+iris-rs --format jsonl rooms --members 123456789
 
-# 3. Send messages, stdin pipes, images, or files (by ID or --room-name!)
+# 3. Send messages, stdin pipes, images, or files (by ID or unambiguous --room-name!)
 iris-rs send 123456789 "배포가 완료되었습니다."
 echo "빌드 성공!" | iris-rs send --room-name "개발팀" --image report.png
 
-# 4. Stream live events (tail chat, pipe JSONL to jq, or run ad-hoc shell hooks!)
+# 4. Stream live events (tail chat, pipe JSONL to jq, or run bounded async shell hooks!)
 iris-rs listen --room "개발팀"
-iris-rs listen --format jsonl --origin MSG | jq -r '"\(.sender): \(.msg)"'
+iris-rs listen --room-id 123456789 --format jsonl --origin MSG | jq -r '"\(.sender): \(.msg)"'
 iris-rs listen --match '^!ping$' --exec 'iris-rs send "$IRIS_ROOM_ID" "pong!"'
 
-# 5. Read room history, inspect messages, reactions, deleted recovery, full-text search
-iris-rs history 123456789 --limit 30
+# 5. Read room history, inspect messages, reactions, deleted recovery, full-text search, SQL
+iris-rs history 123456789 --limit 30 --from 1700000000
 iris-rs msg 3932471491267289089 --deleted
-iris-rs search "회의록" --room 123456789
-iris-rs query "SELECT id, name FROM chat_rooms LIMIT 5"
+iris-rs search "회의록" --room 123456789 --from 1700000000
+iris-rs query "SELECT id, name FROM chat_rooms WHERE id = ? LIMIT 5" 123456789
+iris-rs query "SELECT ? AS code" --bind-str "01234"
 
-# 6. Send KakaoLink ad-hoc
+# 6. Send KakaoLink ad-hoc (supports --from, --room-type, partial --app-key/--origin overrides)
 iris-rs kakaolink config YOUR_APP_KEY https://example.com
-iris-rs kakaolink send "내 채팅방" 12345 --args '{"title":"알림"}'
+iris-rs kakaolink send "내 채팅방" 12345 --args '{"title":"알림"}' --from chatrooms --room-type open-multi
 
 # 7. Manage iris.db admin/ban/kv
 iris-rs admin add 123456789
 iris-rs ban add 987654321
+iris-rs kv put raw_id 01234 --string
 iris-rs kv list
 
-# 8. Scaffold a new AI-ready bot project (modular or minimal)
+# 8. Scaffold a new AI-ready bot project (modular with src/lib.rs + --validate/--manifest, or minimal)
 iris-rs init my-bot --template modular
 
-# 9. Print the compact LLM/AI handbook or KakaoTalk 26.10+ DB schema cheatsheet
+# 9. Generate or manage Linux systemd service units
+iris-rs --json service create --dry-run --name my-bot --user botuser --endpoint 127.0.0.1:3000
+
+# 10. Print the compact LLM/AI handbook or KakaoTalk 26.10+ DB schema cheatsheet
 iris-rs llms
 iris-rs schema
 iris-rs schema --live --table db1.chat_logs
@@ -165,7 +188,7 @@ iris-rs schema --live --table db1.chat_logs
 - **[AGENTS.md](./AGENTS.md)** — Repository guide and best practices for coding agents.
 - **[llms.txt](./llms.txt)** — Compact, copy-pasteable SDK & CLI cheatsheet (also printed via `iris-rs llms`).
 - **[docs/kakao_db_schema.md](./docs/kakao_db_schema.md)** — Verified KakaoTalk Android 26.10.1 & Iris DB schema reference, ATTACH topology, auto-decryption rules, and SQL recipes (also via `iris-rs schema` and `ctx.db()`).
-- **[examples/](./examples/)** — Working examples covering commands, subcommands, routers, middleware, `ask`/`wait_for`, media, history/search, scheduled jobs, Serenity-style `EventHandler`, and KakaoLink.
+- **[examples/](./examples/)** — Working examples covering commands, subcommands, routers, middleware, async KV, `ask`/`wait_for`, media, history/search/`ctx.db()`, scheduled jobs, Serenity-style `EventHandler`, and KakaoLink.
 
 ## License
 
