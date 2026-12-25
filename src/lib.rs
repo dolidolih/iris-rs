@@ -1,3 +1,4 @@
+#![cfg_attr(docsrs, feature(doc_auto_cfg))]
 //! # `iris-rs` — AI-Friendly Rust Framework & CLI for Iris (KakaoTalk Bot Backend)
 //!
 //! `iris-rs` is a modern async Rust port and evolution of `irispy-client` designed for
@@ -81,8 +82,9 @@ pub use kakaolink::{
 pub use kv::{KakaoLinkConfig, KvEntry, KvStore, NamespacedKv};
 pub use middleware::{Middleware, Next};
 pub use models::{
-    AppContext, Avatar, ChatContext, ChatImage, CommandInfo, ErrorContext, EventKind, MemberType,
-    Message, MessageExtension, MessageType, RawIrisEvent, Room, User,
+    AppContext, Avatar, ChatContext, ChatImage, CommandInfo, ErrorContext, EventKind, FeedEvent,
+    FeedMember, FileAttachment, MemberType, Message, MessageExtension, MessageType, RawIrisEvent,
+    Room, RoomType, User,
 };
 
 /// Recommended single-line import for bot code: `use iris_rs::prelude::*;`.
@@ -104,7 +106,7 @@ pub mod prelude {
     pub use crate::kv::{KvStore, NamespacedKv};
     pub use crate::middleware::{Middleware, Next};
     pub use crate::models::{
-        AppContext, ChatContext, ChatImage, CommandInfo, ErrorContext, EventKind, MemberType,
-        Message, MessageType, Room, User,
+        AppContext, ChatContext, ChatImage, CommandInfo, ErrorContext, EventKind, FeedEvent,
+        FeedMember, FileAttachment, MemberType, Message, MessageType, Room, RoomType, User,
     };
 }

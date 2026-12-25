@@ -168,6 +168,9 @@ impl User {
                 match sql_res {
                     Ok(Some(name)) if !name.is_empty() => Ok(Some(name)),
                     Ok(_) => Ok(None),
+                    // KakaoTalk 26.7.2+ / 26.10+ removed `db2.friends`; cache `None` instead of
+                    // re-running both HTTP requests on every subsequent call.
+                    Err(ref err) if is_missing_table_error(err) => Ok(None),
                     // Transient SQL/transport failure: do NOT permanently cache `None` even if
                     // `/user/name/{id}` returned `Ok(None)`.
                     Err(err) => {
@@ -341,6 +344,7 @@ impl Avatar {
                 match sql_res {
                     Ok(Some(u)) if !u.is_empty() => Ok(Some(u)),
                     Ok(_) => Ok(None),
+                    Err(ref err) if is_missing_table_error(err) => Ok(None),
                     Err(err) => {
                         tracing::debug!(
                             user_id = self.user_id,
@@ -391,6 +395,11 @@ impl Avatar {
         let img = image::load_from_memory(bytes).map_err(crate::Error::other)?;
         Ok(Some(img))
     }
+}
+
+fn is_missing_table_error(err: &crate::Error) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("no such table")
 }
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::api::IrisApi;
+use crate::api::{IrisApi, json_as_i64};
 use crate::endpoint::IrisEndpoint;
 use crate::error::Result;
 use crate::kv::KvStore;
@@ -27,6 +27,47 @@ pub use error::KakaoLinkError;
 const DEFAULT_KAKAOTALK_VERSION: &str = "26.10.1";
 const ANDROID_SDK_VER: u32 = 34;
 const ANDROID_WEBVIEW_UA: &str = "Mozilla/5.0 (Linux; Android 14; SM-S918B Build/UP1A.231005.007; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/126.0.6478.122 Mobile Safari/537.36";
+
+#[derive(Debug, Clone)]
+pub(crate) struct KakaoLinkEndpoints {
+    pub api_account_base: String,
+    pub e_kakao_base: String,
+    pub sharer_base: String,
+    pub accounts_base: String,
+    pub auth_base: String,
+    pub allow_insecure_continue_host: Option<String>,
+}
+
+impl Default for KakaoLinkEndpoints {
+    fn default() -> Self {
+        Self {
+            api_account_base: "https://api-account.kakao.com".into(),
+            e_kakao_base: "https://e.kakao.com".into(),
+            sharer_base: "https://sharer.kakao.com".into(),
+            accounts_base: "https://accounts.kakao.com".into(),
+            auth_base: "https://auth.kakao.com".into(),
+            allow_insecure_continue_host: None,
+        }
+    }
+}
+
+impl KakaoLinkEndpoints {
+    /// Point all KakaoLink HTTP calls to a single local mock server (used by `MockIrisServer` / `TestApp`).
+    pub(crate) fn mock_local(base: &str) -> Self {
+        let trimmed = base.trim_end_matches('/').to_owned();
+        let host = url::Url::parse(&trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+        Self {
+            api_account_base: trimmed.clone(),
+            e_kakao_base: trimmed.clone(),
+            sharer_base: trimmed.clone(),
+            accounts_base: trimmed.clone(),
+            auth_base: trimmed,
+            allow_insecure_continue_host: host,
+        }
+    }
+}
 
 fn default_kakaotalk_version() -> String {
     std::env::var("IRIS_KAKAOTALK_VERSION")
@@ -69,12 +110,17 @@ impl SearchRoomType {
     }
 }
 
-/// Request builder for sending a KakaoLink custom template message.
+/// Request builder for sending a KakaoLink custom/default/scrap template message.
 #[derive(Debug, Clone)]
 pub struct KakaoLinkSendRequest {
     pub receiver_name: String,
+    /// Optional KakaoTalk room/receiver ID matched before falling back to `receiver_name`
+    /// (prevents collisions when multiple chat rooms share the same title).
+    pub receiver_id: Option<i64>,
     pub template_id: i64,
     pub template_args: Value,
+    /// Kakao sharer `validation_action` (`"custom"`, `"default"`, or `"scrap"`; default `"custom"`).
+    pub validation_action: String,
     pub app_key: Option<String>,
     pub origin: Option<String>,
     pub search_exact: bool,
@@ -87,14 +133,28 @@ impl KakaoLinkSendRequest {
     pub fn new(receiver_name: impl Into<String>, template_id: i64, template_args: Value) -> Self {
         Self {
             receiver_name: receiver_name.into(),
+            receiver_id: None,
             template_id,
             template_args,
+            validation_action: "custom".into(),
             app_key: None,
             origin: None,
             search_exact: true,
             search_from: SearchFrom::All,
             search_room_type: SearchRoomType::All,
         }
+    }
+
+    /// Match a specific receiver/room ID first before falling back to `receiver_name`.
+    pub fn receiver_id(mut self, receiver_id: i64) -> Self {
+        self.receiver_id = Some(receiver_id);
+        self
+    }
+
+    /// Override `validation_action` (defaults to `"custom"`; e.g. `"default"` or `"scrap"`).
+    pub fn validation_action(mut self, action: impl Into<String>) -> Self {
+        self.validation_action = action.into();
+        self
     }
 
     pub fn app_key(mut self, app_key: impl Into<String>) -> Self {
@@ -134,6 +194,7 @@ impl SessionState {
         let client = Client::builder()
             .cookie_provider(Arc::clone(&jar))
             .default_headers(web_headers(kakaotalk_version)?)
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self { client, jar })
@@ -147,6 +208,7 @@ pub struct KakaoLink {
     default_app_key: Option<String>,
     default_origin: Option<String>,
     kakaotalk_version: String,
+    urls: KakaoLinkEndpoints,
     session: Arc<Mutex<SessionState>>,
 }
 
@@ -162,21 +224,42 @@ impl std::fmt::Debug for KakaoLink {
 }
 
 impl KakaoLink {
-    /// Create a new `KakaoLink` client targeting an already-parsed [`IrisEndpoint`].
-    pub fn from_endpoint(
-        endpoint: IrisEndpoint,
+    /// Create a new `KakaoLink` client reusing an existing [`IrisApi`] (preserving timeout,
+    /// retries, and custom HTTP client settings).
+    pub fn with_api(
+        iris_api: IrisApi,
         default_app_key: Option<String>,
         default_origin: Option<String>,
     ) -> Result<Self> {
         let kakaotalk_version = default_kakaotalk_version();
         let session = SessionState::fresh(&kakaotalk_version)?;
         Ok(Self {
-            iris_api: IrisApi::new(endpoint),
+            iris_api,
             default_app_key,
             default_origin,
             kakaotalk_version,
+            urls: KakaoLinkEndpoints::default(),
             session: Arc::new(Mutex::new(session)),
         })
+    }
+
+    /// Create a new `KakaoLink` client targeting an already-parsed [`IrisEndpoint`].
+    pub fn from_endpoint(
+        endpoint: IrisEndpoint,
+        default_app_key: Option<String>,
+        default_origin: Option<String>,
+    ) -> Result<Self> {
+        Self::with_api(IrisApi::new(endpoint), default_app_key, default_origin)
+    }
+
+    pub(crate) fn with_mock_local_endpoints(mut self, mock_base: &str) -> Self {
+        self.urls = KakaoLinkEndpoints::mock_local(mock_base);
+        self
+    }
+
+    pub(crate) fn with_iris_api(mut self, api: IrisApi) -> Self {
+        self.iris_api = api;
+        self
     }
 
     /// Create a new `KakaoLink` client targeting an Iris server.
@@ -225,46 +308,69 @@ impl KakaoLink {
         let ka = build_ka(&origin);
         let mut session = self.session.lock().await;
 
-        let picker_data = self
-            .get_picker_data_locked(
-                &mut session,
-                &app_key,
-                &ka,
-                req.template_id,
-                &req.template_args,
-            )
-            .await?;
+        for attempt in 0..2 {
+            let picker_data = self
+                .get_picker_data_locked(
+                    &mut session,
+                    &app_key,
+                    &ka,
+                    &req.validation_action,
+                    req.template_id,
+                    &req.template_args,
+                )
+                .await?;
 
-        let checksum = picker_data
-            .get("checksum")
-            .and_then(Value::as_str)
-            .ok_or_else(|| KakaoLinkError::SendFailed("missing checksum in picker data".into()))?;
-        let csrf = picker_data
-            .get("csrfToken")
-            .and_then(Value::as_str)
-            .ok_or_else(|| KakaoLinkError::SendFailed("missing csrfToken in picker data".into()))?;
-        let short_key = picker_data
-            .get("shortKey")
-            .and_then(Value::as_str)
-            .ok_or_else(|| KakaoLinkError::SendFailed("missing shortKey in picker data".into()))?;
+            let checksum = picker_data
+                .get("checksum")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    KakaoLinkError::SendFailed("missing checksum in picker data".into())
+                })?;
+            let csrf = picker_data
+                .get("csrfToken")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    KakaoLinkError::SendFailed("missing csrfToken in picker data".into())
+                })?;
+            let short_key = picker_data
+                .get("shortKey")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    KakaoLinkError::SendFailed("missing shortKey in picker data".into())
+                })?;
 
-        let receiver = search_picker_receiver(
-            &req.receiver_name,
-            &picker_data,
-            req.search_exact,
-            req.search_from,
-            req.search_room_type,
-        )?;
+            let receiver = search_picker_receiver_with_id(
+                &req.receiver_name,
+                req.receiver_id,
+                &picker_data,
+                req.search_exact,
+                req.search_from,
+                req.search_room_type,
+            )?;
 
-        self.picker_send_locked(
-            &session.client,
-            &app_key,
-            short_key,
-            checksum,
-            csrf,
-            &receiver,
-        )
-        .await
+            match self
+                .picker_send_locked(
+                    &session.client,
+                    &app_key,
+                    short_key,
+                    checksum,
+                    csrf,
+                    &receiver,
+                )
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(KakaoLinkError::Login(_)) if attempt == 0 => {
+                    // Session expired between `/picker/link` and `/picker/send`; re-login once and retry.
+                    self.login_locked(&mut session).await?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Err(KakaoLinkError::Login(
+            "picker/send redirected to authentication page after re-login".into(),
+        ))
     }
 
     async fn picker_send_locked(
@@ -279,14 +385,16 @@ impl KakaoLink {
         let receiver_json = serde_json::to_string(receiver)?;
         let receiver_b64 =
             base64::engine::general_purpose::URL_SAFE.encode(receiver_json.as_bytes());
+        let send_url = format!("{}/picker/send", self.urls.sharer_base);
+        let origin_hdr = HeaderValue::from_str(&self.urls.sharer_base)
+            .unwrap_or_else(|_| HeaderValue::from_static("https://sharer.kakao.com"));
+        let referer_hdr = HeaderValue::from_str(&format!("{}/picker/link", self.urls.sharer_base))
+            .unwrap_or_else(|_| HeaderValue::from_static("https://sharer.kakao.com/picker/link"));
 
         let res = client
-            .post("https://sharer.kakao.com/picker/send")
-            .header(ORIGIN, HeaderValue::from_static("https://sharer.kakao.com"))
-            .header(
-                REFERER,
-                HeaderValue::from_static("https://sharer.kakao.com/picker/link"),
-            )
+            .post(send_url)
+            .header(ORIGIN, origin_hdr)
+            .header(REFERER, referer_hdr)
             .form(&[
                 ("app_key", app_key),
                 ("short_key", short_key),
@@ -324,28 +432,45 @@ impl KakaoLink {
         session: &mut SessionState,
         app_key: &str,
         ka: &str,
+        validation_action: &str,
         template_id: i64,
         template_args: &Value,
     ) -> std::result::Result<Value, KakaoLinkError> {
-        let validation_params = serde_json::to_string(&json!({
-            "link_ver": "4.0",
-            "template_id": template_id,
-            "template_args": template_args,
-        }))?;
+        let validation_params = if validation_action == "custom" {
+            serde_json::to_string(&json!({
+                "link_ver": "4.0",
+                "template_id": template_id,
+                "template_args": template_args,
+            }))?
+        } else {
+            serde_json::to_string(&json!({
+                "link_ver": "4.0",
+                "template_object": template_args,
+            }))?
+        };
 
+        // Cold start: authenticate first before sending `app_key` & `template_args` to sharer.
         let mut logged_in_this_attempt = false;
+        if !has_kakao_session_cookies_for(&session.jar, &self.urls.sharer_base) {
+            self.login_locked(session).await?;
+            logged_in_this_attempt = true;
+        }
+
+        let picker_url = format!("{}/picker/link", self.urls.sharer_base);
+        let origin_hdr = HeaderValue::from_str(&self.urls.sharer_base)
+            .unwrap_or_else(|_| HeaderValue::from_static("https://sharer.kakao.com"));
+        let referer_hdr = HeaderValue::from_str(&format!("{}/", self.urls.sharer_base))
+            .unwrap_or_else(|_| HeaderValue::from_static("https://sharer.kakao.com/"));
+
         let mut res = session
             .client
-            .post("https://sharer.kakao.com/picker/link")
-            .header(ORIGIN, HeaderValue::from_static("https://sharer.kakao.com"))
-            .header(
-                REFERER,
-                HeaderValue::from_static("https://sharer.kakao.com/"),
-            )
+            .post(&picker_url)
+            .header(ORIGIN, origin_hdr.clone())
+            .header(REFERER, referer_hdr.clone())
             .form(&[
                 ("app_key", app_key),
                 ("ka", ka),
-                ("validation_action", "custom"),
+                ("validation_action", validation_action),
                 ("validation_params", validation_params.as_str()),
             ])
             .send()
@@ -362,7 +487,7 @@ impl KakaoLink {
             logged_in_this_attempt = true;
 
             res = if let Some(next_url) = continue_url {
-                let safe_url = validate_kakao_continue_url(&next_url, &login_url)?;
+                let safe_url = self.validate_continue_url(&next_url, &login_url)?;
                 let mut req = session.client.get(safe_url);
                 if let Ok(referer) = HeaderValue::from_str(login_url.as_str()) {
                     req = req.header(REFERER, referer);
@@ -371,16 +496,13 @@ impl KakaoLink {
             } else {
                 session
                     .client
-                    .post("https://sharer.kakao.com/picker/link")
-                    .header(ORIGIN, HeaderValue::from_static("https://sharer.kakao.com"))
-                    .header(
-                        REFERER,
-                        HeaderValue::from_static("https://sharer.kakao.com/"),
-                    )
+                    .post(&picker_url)
+                    .header(ORIGIN, origin_hdr.clone())
+                    .header(REFERER, referer_hdr.clone())
                     .form(&[
                         ("app_key", app_key),
                         ("ka", ka),
-                        ("validation_action", "custom"),
+                        ("validation_action", validation_action),
                         ("validation_params", validation_params.as_str()),
                     ])
                     .send()
@@ -410,6 +532,25 @@ impl KakaoLink {
             res = req.send().await?;
         }
 
+        if res.url().path().starts_with("/login") {
+            return Err(KakaoLinkError::Login(format!(
+                "picker/link redirected to login page: {}",
+                res.url().as_str()
+            )));
+        }
+
+        let status = res.status();
+        if !status.is_success() {
+            let body = res.text().await.unwrap_or_default();
+            let snippet = truncate_snippet(&body, 240);
+            let msg = if snippet.is_empty() {
+                format!("picker/link returned HTTP {status}")
+            } else {
+                format!("picker/link returned HTTP {status}: {snippet}")
+            };
+            return Err(KakaoLinkError::SendFailed(msg));
+        }
+
         let html = res.text().await?;
         match parse_server_data(&html) {
             Ok(data) => Ok(data),
@@ -418,20 +559,23 @@ impl KakaoLink {
                 self.login_locked(session).await?;
                 let mut retry_res = session
                     .client
-                    .post("https://sharer.kakao.com/picker/link")
-                    .header(ORIGIN, HeaderValue::from_static("https://sharer.kakao.com"))
-                    .header(
-                        REFERER,
-                        HeaderValue::from_static("https://sharer.kakao.com/"),
-                    )
+                    .post(&picker_url)
+                    .header(ORIGIN, origin_hdr)
+                    .header(REFERER, referer_hdr)
                     .form(&[
                         ("app_key", app_key),
                         ("ka", ka),
-                        ("validation_action", "custom"),
+                        ("validation_action", validation_action),
                         ("validation_params", validation_params.as_str()),
                     ])
                     .send()
                     .await?;
+                if retry_res.url().path().starts_with("/login") {
+                    return Err(KakaoLinkError::Login(format!(
+                        "picker/link redirected to login after re-login: {}",
+                        retry_res.url().as_str()
+                    )));
+                }
                 if retry_res.url().path().starts_with("/talk_tms_auth/service") {
                     let tfa_url = retry_res.url().clone();
                     if !retry_res.status().is_success() {
@@ -452,11 +596,44 @@ impl KakaoLink {
                     }
                     retry_res = req.send().await?;
                 }
+                let retry_status = retry_res.status();
+                if !retry_status.is_success() {
+                    let body = retry_res.text().await.unwrap_or_default();
+                    let snippet = truncate_snippet(&body, 240);
+                    let msg = if snippet.is_empty() {
+                        format!("picker/link retry returned HTTP {retry_status}")
+                    } else {
+                        format!("picker/link retry returned HTTP {retry_status}: {snippet}")
+                    };
+                    return Err(KakaoLinkError::SendFailed(msg));
+                }
                 let retry_html = retry_res.text().await?;
                 parse_server_data(&retry_html)
             }
             Err(err) => Err(err),
         }
+    }
+
+    fn validate_continue_url(
+        &self,
+        raw: &str,
+        base_url: &url::Url,
+    ) -> std::result::Result<url::Url, KakaoLinkError> {
+        if let Some(ref allowed_host) = self.urls.allow_insecure_continue_host {
+            let trimmed = raw.trim();
+            let resolved = if trimmed.starts_with('/') {
+                base_url.join(trimmed)
+            } else {
+                url::Url::parse(trimmed)
+            }
+            .map_err(|e| KakaoLinkError::Login(format!("invalid continue URL '{trimmed}': {e}")))?;
+            if resolved.host_str().map(str::to_ascii_lowercase).as_deref()
+                == Some(allowed_host.as_str())
+            {
+                return Ok(resolved);
+            }
+        }
+        validate_kakao_continue_url(raw, base_url)
     }
 
     async fn login_locked(
@@ -479,7 +656,7 @@ impl KakaoLink {
         // Verify that `e.kakao.com` issued `.kakao.com` auth cookies (e.g. `_kawlt`, `_karmt`)
         // visible to `sharer.kakao.com`. Note: Kakao removed `e.kakao.com/api/v1/users/me` (404),
         // so cookie issuance is both faster and reliable.
-        if !has_kakao_session_cookies(&session.jar) {
+        if !has_kakao_session_cookies_for(&session.jar, &self.urls.sharer_base) {
             return Err(KakaoLinkError::Login(
                 "e.kakao.com did not issue Kakao session cookies after TGT submission".into(),
             ));
@@ -494,22 +671,25 @@ impl KakaoLink {
         tfa_html: &str,
     ) -> std::result::Result<url::Url, KakaoLinkError> {
         let tfa = parse_tfa_next_data(tfa_html)?;
-        let validated_continue = validate_kakao_continue_url(&tfa.continue_url, tfa_url)?;
+        let validated_continue = self.validate_continue_url(&tfa.continue_url, tfa_url)?;
 
         self.confirm_token(client, &tfa.token).await?;
 
         const MAX_POLL_ATTEMPTS: usize = 3;
         let referer = HeaderValue::from_str(tfa_url.as_str())
             .unwrap_or_else(|_| HeaderValue::from_static("https://accounts.kakao.com/"));
+        let origin_hdr = HeaderValue::from_str(&self.urls.accounts_base)
+            .unwrap_or_else(|_| HeaderValue::from_static("https://accounts.kakao.com"));
+        let poll_url = format!(
+            "{}/api/v2/talk_tms_auth/poll_from_service.json",
+            self.urls.accounts_base
+        );
         let mut last_err = None;
 
         for attempt in 0..MAX_POLL_ATTEMPTS {
             let res = client
-                .post("https://accounts.kakao.com/api/v2/talk_tms_auth/poll_from_service.json")
-                .header(
-                    ORIGIN,
-                    HeaderValue::from_static("https://accounts.kakao.com"),
-                )
+                .post(&poll_url)
+                .header(ORIGIN, origin_hdr.clone())
                 .header(REFERER, referer.clone())
                 .json(&json!({
                     "_csrf": tfa.csrf,
@@ -553,12 +733,12 @@ impl KakaoLink {
         two_factor_token: &str,
     ) -> std::result::Result<(), KakaoLinkError> {
         let sdk = ANDROID_SDK_VER.to_string();
+        let main_html_url = format!("{}/fa/main.html", self.urls.auth_base);
+        let accounts_referer = HeaderValue::from_str(&format!("{}/", self.urls.accounts_base))
+            .unwrap_or_else(|_| HeaderValue::from_static("https://accounts.kakao.com/"));
         let res = client
-            .get("https://auth.kakao.com/fa/main.html")
-            .header(
-                REFERER,
-                HeaderValue::from_static("https://accounts.kakao.com/"),
-            )
+            .get(&main_html_url)
+            .header(REFERER, accounts_referer)
             .query(&[
                 ("os", "android"),
                 ("country_iso", "KR"),
@@ -590,10 +770,13 @@ impl KakaoLink {
         let confirm_data = parse_confirm_page(&html)?;
         let confirm_referer = HeaderValue::from_str(main_url.as_str())
             .unwrap_or_else(|_| HeaderValue::from_static("https://auth.kakao.com/fa/main.html"));
+        let auth_origin = HeaderValue::from_str(&self.urls.auth_base)
+            .unwrap_or_else(|_| HeaderValue::from_static("https://auth.kakao.com"));
+        let confirm_url = format!("{}/talk_tms_auth/confirm_token.json", self.urls.auth_base);
 
         let confirm_res = client
-            .post("https://auth.kakao.com/talk_tms_auth/confirm_token.json")
-            .header(ORIGIN, HeaderValue::from_static("https://auth.kakao.com"))
+            .post(confirm_url)
+            .header(ORIGIN, auth_origin)
             .header(REFERER, confirm_referer)
             .form(&[
                 ("client_id", confirm_data.client_id.as_str()),
@@ -641,7 +824,7 @@ impl KakaoLink {
                 .map_err(|e| KakaoLinkError::Login(format!("invalid ka-tgt header: {e}")))?,
         );
         let res = client
-            .get("https://e.kakao.com")
+            .get(&self.urls.e_kakao_base)
             .headers(headers)
             .send()
             .await?;
@@ -654,8 +837,9 @@ impl KakaoLink {
         client: &Client,
         token: &str,
     ) -> std::result::Result<String, KakaoLinkError> {
+        let tgt_url = format!("{}/v1/auth/tgt", self.urls.api_account_base);
         let res = client
-            .post("https://api-account.kakao.com/v1/auth/tgt")
+            .post(tgt_url)
             .headers(app_headers(token, &self.kakaotalk_version)?)
             .form(&[
                 ("key_type", "talk_session_info"),
@@ -710,6 +894,37 @@ impl IrisLink {
     pub fn from_default_kv(iris_url: &str) -> Result<Self> {
         let kv = KvStore::open_default()?;
         Self::from_kv(iris_url, &kv)
+    }
+
+    /// Create an `IrisLink` reusing an existing [`IrisApi`] with explicit `app_key` and `origin`.
+    pub fn with_api(
+        api: IrisApi,
+        app_key: impl Into<String>,
+        origin: impl Into<String>,
+    ) -> Result<Self> {
+        let authority = api.endpoint().authority().to_owned();
+        let client = KakaoLink::with_api(api, Some(app_key.into()), Some(origin.into()))?;
+        Ok(Self {
+            iris_url: authority,
+            client,
+        })
+    }
+
+    /// Re-target this `IrisLink` to a new [`IrisApi`] (preserving credentials & version).
+    pub(crate) fn retarget_api(&self, api: IrisApi) -> Self {
+        let authority = api.endpoint().authority().to_owned();
+        Self {
+            iris_url: authority,
+            client: self.client.clone().with_iris_api(api),
+        }
+    }
+
+    /// Re-target all KakaoLink HTTP hosts to a local mock server (used by `TestApp`).
+    pub(crate) fn with_mock_local_endpoints(&self, mock_base: &str) -> Self {
+        Self {
+            iris_url: self.iris_url.clone(),
+            client: self.client.clone().with_mock_local_endpoints(mock_base),
+        }
     }
 
     /// Create an `IrisLink` with explicit `app_key` and `origin`.
@@ -836,8 +1051,9 @@ fn web_headers(kakaotalk_version: &str) -> std::result::Result<HeaderMap, KakaoL
     Ok(headers)
 }
 
-fn has_kakao_session_cookies(jar: &Jar) -> bool {
-    let Ok(sharer_url) = url::Url::parse("https://sharer.kakao.com/picker/link") else {
+fn has_kakao_session_cookies_for(jar: &Jar, sharer_base: &str) -> bool {
+    let probe = format!("{}/picker/link", sharer_base.trim_end_matches('/'));
+    let Ok(sharer_url) = url::Url::parse(&probe) else {
         return false;
     };
     let Some(header) = jar.cookies(&sharer_url) else {
@@ -853,6 +1069,11 @@ fn has_kakao_session_cookies(jar: &Jar) -> bool {
         matches!(name.trim(), "_kawlt" | "_karmt" | "_kawltea" | "_karmtea")
             && !value.trim().is_empty()
     })
+}
+
+#[cfg(test)]
+fn has_kakao_session_cookies(jar: &Jar) -> bool {
+    has_kakao_session_cookies_for(jar, "https://sharer.kakao.com")
 }
 
 pub(crate) fn extract_between<'a>(haystack: &'a str, start: &str, end: &str) -> Option<&'a str> {
@@ -1016,6 +1237,7 @@ pub(crate) fn parse_server_data(html: &str) -> std::result::Result<Value, KakaoL
         .ok_or_else(|| KakaoLinkError::Parse("missing 'data' field in serverData".into()))
 }
 
+#[cfg(test)]
 pub(crate) fn search_picker_receiver(
     receiver_name: &str,
     picker_data: &Value,
@@ -1023,7 +1245,25 @@ pub(crate) fn search_picker_receiver(
     search_from: SearchFrom,
     search_room_type: SearchRoomType,
 ) -> std::result::Result<Value, KakaoLinkError> {
-    if receiver_name.trim().is_empty() {
+    search_picker_receiver_with_id(
+        receiver_name,
+        None,
+        picker_data,
+        search_exact,
+        search_from,
+        search_room_type,
+    )
+}
+
+pub(crate) fn search_picker_receiver_with_id(
+    receiver_name: &str,
+    receiver_id: Option<i64>,
+    picker_data: &Value,
+    search_exact: bool,
+    search_from: SearchFrom,
+    search_room_type: SearchRoomType,
+) -> std::result::Result<Value, KakaoLinkError> {
+    if receiver_id.is_none() && receiver_name.trim().is_empty() {
         return Err(KakaoLinkError::ReceiverNotFound(receiver_name.to_owned()));
     }
 
@@ -1040,6 +1280,32 @@ pub(crate) fn search_picker_receiver(
     }
 
     let wanted_room_type = search_room_type.as_wire_str();
+
+    // First pass: exact receiver_id match (eliminates duplicate room-name collisions).
+    if let Some(target_id) = receiver_id {
+        for receiver in &candidates {
+            if let Some(wanted) = wanted_room_type
+                && receiver.get("chat_room_type").and_then(Value::as_str) != Some(wanted)
+            {
+                continue;
+            }
+            let cand_id = receiver
+                .get("id")
+                .or_else(|| receiver.get("chat_id"))
+                .and_then(json_as_i64);
+            if cand_id == Some(target_id) {
+                return Ok((*receiver).clone());
+            }
+        }
+    }
+
+    if receiver_name.trim().is_empty() {
+        return Err(KakaoLinkError::ReceiverNotFound(
+            receiver_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| receiver_name.to_owned()),
+        ));
+    }
 
     for receiver in candidates {
         if let Some(wanted) = wanted_room_type {

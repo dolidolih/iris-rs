@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,12 +27,14 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use crate::api::IrisApi;
 use crate::command::{
     ChatHandlerFn, Command, EventSubscription, MessageMatcher, RoutedCommand, Router,
-    TriggerHandler, format_default_help, into_chat_handler,
+    TriggerHandler, format_command_help, format_default_help, into_chat_handler,
 };
 use crate::endpoint::IrisEndpoint;
 pub use crate::endpoint::read_dotenv_key;
 use crate::error::{Error, Result};
 use crate::guard::{BoxFuture, Guard, GuardOutcome};
+#[cfg(feature = "kakaolink")]
+use crate::kakaolink::IrisLink;
 use crate::kv::KvStore;
 use crate::middleware::{Middleware, Next};
 use crate::models::{
@@ -63,6 +65,8 @@ pub struct CommandManifest {
     pub description: Option<String>,
     pub usage: Option<String>,
     pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_description: Option<String>,
     pub guards: Vec<String>,
     pub case_insensitive: bool,
     pub allow_no_prefix: bool,
@@ -136,6 +140,16 @@ pub trait EventHandler: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Fired on unrecognized event origins (`EventKind::Unknown`).
+    fn on_unknown(&self, _ctx: ChatContext) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Fired once during graceful shutdown after in-flight handlers finish draining.
+    fn on_shutdown(&self, _app: AppContext) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Fired whenever any handler returns `Err(...)`.
     fn on_error(&self, _err: ErrorContext) -> BoxFuture<'_, Result<()>> {
         Box::pin(async { Ok(()) })
@@ -143,10 +157,22 @@ pub trait EventHandler: Send + Sync + 'static {
 }
 
 #[derive(Clone)]
+enum ScheduleKind {
+    Interval {
+        interval: Duration,
+        run_immediately: bool,
+    },
+    DailyAt {
+        hour: u8,
+        minute: u8,
+        utc_offset_minutes: i32,
+    },
+}
+
+#[derive(Clone)]
 struct ScheduledJob {
     name: String,
-    interval: Duration,
-    run_immediately: bool,
+    schedule: ScheduleKind,
     handler: ScheduledHandlerFn,
 }
 
@@ -193,11 +219,14 @@ pub struct Bot {
     error_handlers: Vec<ErrorHandlerFn>,
     ready_handlers: Vec<ReadyHandlerFn>,
     reconnect_handlers: Vec<ReadyHandlerFn>,
+    shutdown_handlers: Vec<ReadyHandlerFn>,
+    unknown_command_handlers: Vec<ChatHandlerFn>,
     scheduled_jobs: Vec<ScheduledJob>,
     max_concurrency: usize,
     reconnect_delay: Duration,
     max_reconnect_delay: Duration,
     shutdown_timeout: Duration,
+    ws_connect_timeout: Duration,
     ws_ping_interval: Duration,
     ws_pong_timeout: Duration,
     webhook_timeout: Duration,
@@ -207,8 +236,16 @@ pub struct Bot {
     allow_self_commands: bool,
     enable_extension_on_connect: bool,
     reply_on_invalid_input: bool,
+    max_reply_chars: Option<usize>,
+    #[cfg(feature = "kakaolink")]
+    kakaolink: Option<IrisLink>,
+    #[cfg(feature = "kakaolink")]
+    kakaolink_from_kv: bool,
+    #[cfg(feature = "kakaolink")]
+    kakaolink_mock_base: Option<String>,
     help_triggers: Vec<String>,
     command_infos_cache: Arc<OnceLock<Arc<Vec<CommandInfo>>>>,
+    webhook_config_synced: Arc<AtomicBool>,
 }
 
 impl Bot {
@@ -243,11 +280,14 @@ impl Bot {
             error_handlers: Vec::new(),
             ready_handlers: Vec::new(),
             reconnect_handlers: Vec::new(),
+            shutdown_handlers: Vec::new(),
+            unknown_command_handlers: Vec::new(),
             scheduled_jobs: Vec::new(),
             max_concurrency: 64,
             reconnect_delay: Duration::from_secs(3),
             max_reconnect_delay: Duration::from_secs(60),
             shutdown_timeout: Duration::from_secs(10),
+            ws_connect_timeout: Duration::from_secs(15),
             ws_ping_interval: Duration::from_secs(30),
             ws_pong_timeout: Duration::from_secs(90),
             webhook_timeout: Duration::from_secs(10),
@@ -257,8 +297,16 @@ impl Bot {
             allow_self_commands: false,
             enable_extension_on_connect: false,
             reply_on_invalid_input: false,
+            max_reply_chars: None,
+            #[cfg(feature = "kakaolink")]
+            kakaolink: None,
+            #[cfg(feature = "kakaolink")]
+            kakaolink_from_kv: false,
+            #[cfg(feature = "kakaolink")]
+            kakaolink_mock_base: None,
             help_triggers: Vec::new(),
             command_infos_cache: Arc::new(OnceLock::new()),
+            webhook_config_synced: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -269,6 +317,9 @@ impl Bot {
 
     /// Create a `Bot` reading `IRIS_URL` (and optional `IRIS_DB`) from process environment
     /// variables or a `.env` file in the current directory (falling back to `"127.0.0.1:3000"`).
+    ///
+    /// Lazily opens the configured `IRIS_DB` path on first KV access or `run()`, so chaining
+    /// `.in_memory_kv()` never creates a stray SQLite file on disk.
     pub fn from_env() -> Result<Self> {
         let url = std::env::var("IRIS_URL")
             .ok()
@@ -281,7 +332,7 @@ impl Bot {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| read_dotenv_key("IRIS_DB"));
         if let Some(db_path) = db {
-            bot = bot.kv_path(db_path)?;
+            bot.kv_path = Some(PathBuf::from(db_path));
         }
         Ok(bot)
     }
@@ -389,12 +440,92 @@ impl Bot {
     pub fn with_endpoint(mut self, endpoint: IrisEndpoint) -> Self {
         self.api = self.api.with_endpoint(endpoint.clone());
         self.endpoint = endpoint;
+        #[cfg(feature = "kakaolink")]
+        if let Some(ref link) = self.kakaolink {
+            self.kakaolink = Some(link.retarget_api(self.api.clone()));
+        }
+        self
+    }
+
+    #[cfg(feature = "kakaolink")]
+    pub(crate) fn with_kakaolink_mock_base(mut self, mock_base: impl Into<String>) -> Self {
+        let base = mock_base.into();
+        if let Some(ref link) = self.kakaolink {
+            self.kakaolink = Some(link.with_mock_local_endpoints(&base));
+        }
+        self.kakaolink_mock_base = Some(base);
         self
     }
 
     /// Configure the HTTP request timeout for [`IrisApi`] calls (default: 30s).
     pub fn http_timeout(mut self, timeout: Duration) -> Self {
         self.api = self.api.with_timeout(timeout);
+        self
+    }
+
+    /// Configure the TCP connect timeout for [`IrisApi`] calls (default: 10s).
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.api = self.api.with_connect_timeout(timeout);
+        self
+    }
+
+    /// Supply a custom `reqwest::Client` (e.g. custom proxies, TLS roots, or pool limits).
+    pub fn http_client(mut self, client: reqwest::Client) -> Self {
+        self.api = IrisApi::with_client(self.endpoint.clone(), client)
+            .with_timeout(self.api.timeout())
+            .with_max_download_bytes(self.api.max_download_bytes())
+            .with_max_get_retries(self.api.max_get_retries());
+        #[cfg(feature = "kakaolink")]
+        if let Some(ref link) = self.kakaolink {
+            self.kakaolink = Some(link.retarget_api(self.api.clone()));
+        }
+        self
+    }
+
+    /// Configure the WebSocket handshake/connect timeout (default: 15s).
+    pub fn ws_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.ws_connect_timeout = timeout.max(Duration::from_millis(50));
+        self
+    }
+
+    /// Automatically split long outgoing text replies into chunks of at most `max_chars`
+    /// characters (passing `0` disables automatic chunking).
+    pub fn max_reply_chars(mut self, max_chars: usize) -> Self {
+        self.max_reply_chars = if max_chars == 0 {
+            None
+        } else {
+            Some(max_chars)
+        };
+        self
+    }
+
+    /// Attach a pre-configured [`IrisLink`] client accessible via `ctx.kakaolink()` and `ctx.reply_kakaolink(...)`.
+    #[cfg(feature = "kakaolink")]
+    pub fn with_kakaolink(mut self, link: IrisLink) -> Self {
+        let mut link = link.retarget_api(self.api.clone());
+        if let Some(ref mock_base) = self.kakaolink_mock_base {
+            link = link.with_mock_local_endpoints(mock_base);
+        }
+        self.kakaolink = Some(link);
+        self.kakaolink_from_kv = false;
+        self
+    }
+
+    /// Configure KakaoLink directly with `app_key` and `origin`, sharing this bot's [`IrisApi`].
+    #[cfg(feature = "kakaolink")]
+    pub fn with_kakaolink_config(
+        self,
+        app_key: impl Into<String>,
+        origin: impl Into<String>,
+    ) -> Result<Self> {
+        let link = IrisLink::with_api(self.api.clone(), app_key, origin)?;
+        Ok(self.with_kakaolink(link))
+    }
+
+    /// Enable automatic KakaoLink loading from `kakaolink_config` in this bot's [`KvStore`] (`iris.db`).
+    #[cfg(feature = "kakaolink")]
+    pub fn with_kakaolink_from_kv(mut self) -> Self {
+        self.kakaolink_from_kv = true;
         self
     }
 
@@ -568,6 +699,7 @@ impl Bot {
     pub fn command(mut self, command: Command) -> Self {
         self.commands.push(RoutedCommand {
             group: None,
+            group_description: None,
             guards: Vec::new(),
             middlewares: Vec::new(),
             command,
@@ -602,7 +734,7 @@ impl Bot {
         self
     }
 
-    /// Register a top-level regex trigger.
+    /// Register a top-level regex trigger (captured groups are available via `ctx.captures()` / `ctx.capture(idx)`).
     pub fn on_regex<F, Fut>(mut self, pattern: &str, handler: F) -> Result<Self>
     where
         F: Fn(ChatContext) -> Fut + Send + Sync + 'static,
@@ -617,6 +749,33 @@ impl Bot {
             handler: into_chat_handler(handler),
         });
         Ok(self)
+    }
+
+    /// Register a top-level regex trigger whose handler directly receives `(ChatContext, Vec<String>)`
+    /// where `captures[0]` is the full match and `captures[1..]` are capture groups.
+    pub fn on_regex_captures<F, Fut>(self, pattern: &str, handler: F) -> Result<Self>
+    where
+        F: Fn(ChatContext, Vec<String>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.on_regex(pattern, move |ctx| {
+            let h = handler.clone();
+            let caps = ctx.captures().to_vec();
+            async move { h(ctx, caps).await }
+        })
+    }
+
+    /// Register a fallback handler fired when a message starts with a configured prefix (e.g. `"!"`)
+    /// but does not match any registered command or help trigger.
+    pub fn on_unknown_command<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(ChatContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.unknown_command_handlers
+            .push(into_chat_handler(handler));
+        self
     }
 
     /// Register an event handler for a specific [`EventKind`].
@@ -740,7 +899,18 @@ impl Bot {
         self
     }
 
-    /// Schedule a periodic background task (e.g. reminders, feed polling, daily briefings).
+    /// Triggered once during graceful shutdown after in-flight handlers finish draining.
+    pub fn on_shutdown<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(AppContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.shutdown_handlers
+            .push(Arc::new(move |app| Box::pin(handler(app))));
+        self
+    }
+
+    /// Schedule a periodic background task (e.g. reminders, feed polling, health checks).
     pub fn every<F, Fut>(mut self, name: impl Into<String>, interval: Duration, handler: F) -> Self
     where
         F: Fn(AppContext) -> Fut + Send + Sync + 'static,
@@ -748,8 +918,10 @@ impl Bot {
     {
         self.scheduled_jobs.push(ScheduledJob {
             name: name.into(),
-            interval,
-            run_immediately: false,
+            schedule: ScheduleKind::Interval {
+                interval,
+                run_immediately: false,
+            },
             handler: Arc::new(move |app| Box::pin(handler(app))),
         });
         self
@@ -768,11 +940,69 @@ impl Bot {
     {
         self.scheduled_jobs.push(ScheduledJob {
             name: name.into(),
-            interval,
-            run_immediately: true,
+            schedule: ScheduleKind::Interval {
+                interval,
+                run_immediately: true,
+            },
             handler: Arc::new(move |app| Box::pin(handler(app))),
         });
         self
+    }
+
+    /// Schedule a daily wall-clock job at `hour:minute` using a fixed UTC offset in minutes
+    /// (e.g. `+540` for KST `UTC+9`, `0` for UTC).
+    pub fn daily_at<F, Fut>(
+        mut self,
+        name: impl Into<String>,
+        hour: u8,
+        minute: u8,
+        utc_offset_minutes: i32,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(AppContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.scheduled_jobs.push(ScheduledJob {
+            name: name.into(),
+            schedule: ScheduleKind::DailyAt {
+                hour,
+                minute,
+                utc_offset_minutes,
+            },
+            handler: Arc::new(move |app| Box::pin(handler(app))),
+        });
+        self
+    }
+
+    /// Schedule a daily wall-clock job at `hour:minute` KST (`UTC+9`, Korea Standard Time).
+    pub fn daily_at_kst<F, Fut>(
+        self,
+        name: impl Into<String>,
+        hour: u8,
+        minute: u8,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(AppContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.daily_at(name, hour, minute, 9 * 60, handler)
+    }
+
+    /// Schedule a daily wall-clock job at `hour:minute` UTC.
+    pub fn daily_at_utc<F, Fut>(
+        self,
+        name: impl Into<String>,
+        hour: u8,
+        minute: u8,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(AppContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.daily_at(name, hour, minute, 0, handler)
     }
 
     // ── Runtime & Dispatch ─────────────────────────────────────────────────────
@@ -787,7 +1017,13 @@ impl Bot {
         let mut list: Vec<CommandInfo> = self
             .commands
             .iter()
-            .map(|c| c.command.to_info(c.group.as_deref(), &self.prefixes))
+            .map(|c| {
+                c.command.to_info(
+                    c.group.as_deref(),
+                    c.group_description.as_deref(),
+                    &self.prefixes,
+                )
+            })
             .collect();
         if let Some((first, rest)) = self.help_triggers.split_first() {
             let fmt_name = |raw: &str| {
@@ -806,9 +1042,10 @@ impl Bot {
             list.push(CommandInfo {
                 name: fmt_name(first),
                 aliases: rest.iter().map(|s| fmt_name(s)).collect(),
-                description: Some("사용 가능한 명령어 목록을 표시합니다".into()),
-                usage: Some(fmt_name(first)),
+                description: Some("사용 가능한 명령어 목록 또는 상세 도움말을 표시합니다".into()),
+                usage: Some(format!("{} [명령어]", fmt_name(first))),
                 group: None,
+                group_description: None,
                 subcommands: Vec::new(),
                 hidden: false,
             });
@@ -822,6 +1059,13 @@ impl Bot {
             .clone()
     }
 
+    pub(crate) fn without_lifecycle_hooks(mut self) -> Self {
+        self.ready_handlers.clear();
+        self.shutdown_handlers.clear();
+        self.scheduled_jobs.clear();
+        self
+    }
+
     /// Validate bot configuration before startup, returning an error if duplicate or conflicting
     /// command/alias/help triggers (including mixed case-sensitive and `case_insensitive`
     /// collisions), whitespace in names/prefixes, empty command groups, duplicate nested
@@ -832,9 +1076,9 @@ impl Bot {
         let mut seen_triggers: HashMap<String, Vec<(usize, String, String, bool)>> = HashMap::new();
 
         for prefix in &self.prefixes {
-            if prefix.chars().any(char::is_whitespace) {
+            if prefix.is_empty() || prefix.chars().any(char::is_whitespace) {
                 conflicts.push(format!(
-                    "command prefix '{prefix}' must not contain whitespace"
+                    "command prefix '{prefix}' must not be empty or contain whitespace"
                 ));
             }
         }
@@ -895,13 +1139,18 @@ impl Bot {
             }
         }
 
-        // Check help trigger validity & collisions against registered commands.
+        // Check help trigger validity, duplicates, & collisions against registered commands.
         let has_prefixes = self.prefixes.iter().any(|p| !p.is_empty());
+        let mut seen_help = HashSet::new();
         for help in &self.help_triggers {
             if help.is_empty() || help.chars().any(char::is_whitespace) {
                 conflicts.push(format!(
                     "help trigger '{help}' must not be empty or contain whitespace"
                 ));
+                continue;
+            }
+            if !seen_help.insert(help.to_ascii_lowercase()) {
+                conflicts.push(format!("duplicate help trigger '{help}'"));
                 continue;
             }
             let help_has_prefix = self
@@ -932,12 +1181,48 @@ impl Bot {
             }
         }
 
-        for job in &self.scheduled_jobs {
-            if job.interval.is_zero() {
+        for ev in &self.events {
+            if ev.kind == EventKind::Error {
                 conflicts.push(format!(
-                    "scheduled job '{}' has Duration::ZERO interval",
-                    job.name
+                    "event listener '{}' registered EventKind::Error via on_event(); use Bot::on_error(...) instead",
+                    ev.label
                 ));
+            }
+        }
+
+        let mut seen_jobs = HashSet::new();
+        for job in &self.scheduled_jobs {
+            if job.name.trim().is_empty() {
+                conflicts.push("scheduled job name must not be empty".to_owned());
+            } else if !seen_jobs.insert(job.name.clone()) {
+                conflicts.push(format!("duplicate scheduled job name '{}'", job.name));
+            }
+            match job.schedule {
+                ScheduleKind::Interval { interval, .. } if interval.is_zero() => {
+                    conflicts.push(format!(
+                        "scheduled job '{}' has Duration::ZERO interval",
+                        job.name
+                    ));
+                }
+                ScheduleKind::DailyAt {
+                    hour,
+                    minute,
+                    utc_offset_minutes,
+                } => {
+                    if hour >= 24 || minute >= 60 {
+                        conflicts.push(format!(
+                            "scheduled job '{}' has invalid daily_at time {:02}:{:02}",
+                            job.name, hour, minute
+                        ));
+                    }
+                    if !(-12 * 60..=14 * 60).contains(&utc_offset_minutes) {
+                        conflicts.push(format!(
+                            "scheduled job '{}' has out-of-range utc_offset_minutes {}",
+                            job.name, utc_offset_minutes
+                        ));
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -974,6 +1259,7 @@ impl Bot {
                     description: reg.command.description.clone(),
                     usage: reg.command.usage.clone(),
                     group: reg.group.clone(),
+                    group_description: reg.group_description.clone(),
                     guards,
                     case_insensitive: reg.command.case_insensitive,
                     allow_no_prefix: reg.command.allow_no_prefix,
@@ -1028,6 +1314,8 @@ impl Bot {
         let raw_id = self.bot_id.load(Ordering::Relaxed);
         let bot_id = if raw_id > 0 { Some(raw_id) } else { None };
         let shutdown_rx = shutdown_rx.unwrap_or_else(|| watch::channel(false).1);
+        #[cfg(feature = "kakaolink")]
+        let kakaolink = self.resolve_kakaolink(&kv);
         AppContext::new(
             self.api.clone(),
             kv,
@@ -1038,9 +1326,28 @@ impl Bot {
             self.exclusive_waiters.clone(),
             self.auto_fetch_long_message,
             self.allow_self_commands,
+            self.max_reply_chars,
+            #[cfg(feature = "kakaolink")]
+            kakaolink,
             permit_slot,
             shutdown_rx,
         )
+    }
+
+    #[cfg(feature = "kakaolink")]
+    fn resolve_kakaolink(&self, kv: &KvStore) -> Option<IrisLink> {
+        if let Some(ref link) = self.kakaolink {
+            return Some(link.clone());
+        }
+        if !self.kakaolink_from_kv {
+            return None;
+        }
+        let cfg = kv.kakaolink_config().ok().flatten()?;
+        let mut link = IrisLink::with_api(self.api.clone(), cfg.app_key, cfg.origin).ok()?;
+        if let Some(ref mock_base) = self.kakaolink_mock_base {
+            link = link.with_mock_local_endpoints(mock_base);
+        }
+        Some(link)
     }
 
     /// Explicitly set the bot user ID (used by `TestApp` or webhook runners).
@@ -1107,6 +1414,42 @@ impl Bot {
         }
     }
 
+    async fn fire_shutdown_hooks(&self, kv: KvStore) {
+        let (_tx, rx) = watch::channel(true);
+        for on_shut in &self.shutdown_handlers {
+            let app = self.app_context_with_runtime(kv.clone(), None, Some(rx.clone()));
+            if let Err(err) = on_shut(app).await {
+                self.emit_error("shutdown", "on_shutdown", err, None).await;
+            }
+        }
+        for handler in &self.trait_handlers {
+            let app = self.app_context_with_runtime(kv.clone(), None, Some(rx.clone()));
+            if let Err(err) = handler.on_shutdown(app).await {
+                self.emit_error("shutdown", "EventHandler::on_shutdown", err, None)
+                    .await;
+            }
+        }
+    }
+
+    /// Deterministically invoke all registered `on_shutdown` hooks (useful for offline tests).
+    pub async fn trigger_shutdown(&self) -> Result<()> {
+        let kv = self.ensure_kv()?.clone();
+        self.fire_shutdown_hooks(kv).await;
+        Ok(())
+    }
+
+    fn has_immediate_scheduled_jobs(&self) -> bool {
+        self.scheduled_jobs.iter().any(|j| {
+            matches!(
+                j.schedule,
+                ScheduleKind::Interval {
+                    run_immediately: true,
+                    ..
+                }
+            )
+        })
+    }
+
     fn spawn_scheduled_jobs(
         &self,
         kv: KvStore,
@@ -1119,38 +1462,78 @@ impl Bot {
             let kv = kv.clone();
             let mut job_stop = stop_tx.subscribe();
             bg_handles.push(tokio::spawn(async move {
-                let interval = if job.interval.is_zero() {
-                    tracing::warn!(
-                        job = %job.name,
-                        "scheduled job interval was Duration::ZERO; clamping to 1ms"
-                    );
-                    Duration::from_millis(1)
-                } else {
-                    job.interval
-                };
-                let mut ticker = tokio::time::interval(interval);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                if !job.run_immediately {
-                    ticker.tick().await;
-                }
-                loop {
-                    if *job_stop.borrow() {
-                        break;
-                    }
-                    tokio::select! {
-                        biased;
-                        res = job_stop.changed() => {
-                            if res.is_err() || *job_stop.borrow() {
+                match job.schedule {
+                    ScheduleKind::Interval {
+                        interval,
+                        run_immediately,
+                    } => {
+                        let interval = if interval.is_zero() {
+                            tracing::warn!(
+                                job = %job.name,
+                                "scheduled job interval was Duration::ZERO; clamping to 1ms"
+                            );
+                            Duration::from_millis(1)
+                        } else {
+                            interval
+                        };
+                        let mut ticker = tokio::time::interval(interval);
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        if !run_immediately {
+                            ticker.tick().await;
+                        }
+                        loop {
+                            if *job_stop.borrow() {
                                 break;
                             }
-                        }
-                        _ = ticker.tick() => {
-                            let app = bot.app_context_with_runtime(kv.clone(), None, Some(job_stop.clone()));
-                            if let Err(err) = (job.handler)(app).await {
-                                bot.emit_error("scheduler", &job.name, err, None).await;
+                            tokio::select! {
+                                biased;
+                                res = job_stop.changed() => {
+                                    if res.is_err() || *job_stop.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = ticker.tick() => {
+                                    let app = bot.app_context_with_runtime(kv.clone(), None, Some(job_stop.clone()));
+                                    if let Err(err) = (job.handler)(app).await {
+                                        bot.emit_error("scheduler", &job.name, err, None).await;
+                                    }
+                                }
                             }
                         }
                     }
+                    ScheduleKind::DailyAt {
+                        hour,
+                        minute,
+                        utc_offset_minutes,
+                    } => loop {
+                        if *job_stop.borrow() {
+                            break;
+                        }
+                        let delay = duration_until_next_daily_at(hour, minute, utc_offset_minutes);
+                        tokio::select! {
+                            biased;
+                            res = job_stop.changed() => {
+                                if res.is_err() || *job_stop.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(delay) => {
+                                if *job_stop.borrow() {
+                                    break;
+                                }
+                                let app = bot.app_context_with_runtime(kv.clone(), None, Some(job_stop.clone()));
+                                if let Err(err) = (job.handler)(app).await {
+                                    bot.emit_error("scheduler", &job.name, err, None).await;
+                                }
+                                // Ensure we advance past the current scheduled second before recomputing.
+                                tokio::select! {
+                                    biased;
+                                    _ = job_stop.changed() => break,
+                                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                                }
+                            }
+                        }
+                    },
                 }
             }));
         }
@@ -1161,44 +1544,18 @@ impl Bot {
         &self,
         mut event_rx: mpsc::Receiver<RawIrisEvent>,
         sem: Arc<Semaphore>,
-        mut stop_rx: watch::Receiver<bool>,
+        stop_rx: watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
         let dispatcher_bot = self.clone();
         tokio::spawn(async move {
             let mut in_flight: JoinSet<()> = JoinSet::new();
-            loop {
-                // Reap any already-completed tasks so JoinSet does not accumulate metadata.
+            // Drain until all senders (`event_tx`) are dropped so events already acknowledged
+            // (e.g. async webhook 200 OK or buffered WS frames) are NOT silently discarded on shutdown.
+            while let Some(raw_event) = event_rx.recv().await {
                 while in_flight.try_join_next().is_some() {}
-                if *stop_rx.borrow() {
+
+                let Ok(permit) = sem.clone().acquire_owned().await else {
                     break;
-                }
-
-                let raw_event = tokio::select! {
-                    biased;
-                    res = stop_rx.changed() => {
-                        if res.is_err() || *stop_rx.borrow() {
-                            break;
-                        }
-                        continue;
-                    }
-                    ev = event_rx.recv() => match ev {
-                        Some(ev) => ev,
-                        None => break,
-                    },
-                };
-
-                let permit = tokio::select! {
-                    biased;
-                    res = stop_rx.changed() => {
-                        if res.is_err() || *stop_rx.borrow() {
-                            break;
-                        }
-                        continue;
-                    }
-                    res = sem.clone().acquire_owned() => match res {
-                        Ok(p) => p,
-                        Err(_) => break,
-                    },
                 };
 
                 let permit_slot = ConcurrencyPermitSlot::new(sem.clone(), permit);
@@ -1269,7 +1626,33 @@ impl Bot {
                     let _ = stop_tx.send(true);
                     break;
                 }
-                res = tokio_tungstenite::connect_async(&ws_url) => res,
+                res = tokio::time::timeout(
+                    self.ws_connect_timeout,
+                    tokio_tungstenite::connect_async(&ws_url),
+                ) => match res {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        tracing::error!(
+                            %ws_url,
+                            secs = self.ws_connect_timeout.as_secs_f32(),
+                            "timed out connecting to Iris WebSocket"
+                        );
+                        let delay = compute_backoff_delay(
+                            self.reconnect_delay,
+                            self.max_reconnect_delay,
+                            reconnect_attempt,
+                        );
+                        reconnect_attempt = reconnect_attempt.saturating_add(1);
+                        tokio::select! {
+                            _ = &mut shutdown => {
+                                let _ = stop_tx.send(true);
+                                break;
+                            }
+                            _ = stop_rx.changed() => break,
+                            _ = tokio::time::sleep(delay) => continue,
+                        }
+                    }
+                },
             };
 
             match connect_res {
@@ -1319,7 +1702,7 @@ impl Bot {
                     if !jobs_started {
                         bg_handles = self.spawn_scheduled_jobs(kv.clone(), &stop_tx);
                         jobs_started = true;
-                        if self.scheduled_jobs.iter().any(|j| j.run_immediately) {
+                        if self.has_immediate_scheduled_jobs() {
                             tokio::task::yield_now().await;
                         }
                     }
@@ -1351,8 +1734,14 @@ impl Bot {
                     let mut awaiting_pong_since: Option<tokio::time::Instant> = None;
 
                     loop {
-                        let pong_deadline =
-                            awaiting_pong_since.map(|since| since + self.ws_pong_timeout);
+                        let backpressured = pending_events.len() >= queue_cap;
+                        // Suspend client Pong timeout while reads are paused under backpressure
+                        // so a busy handler queue never falsely kills a healthy WS connection.
+                        let pong_deadline = if backpressured {
+                            None
+                        } else {
+                            awaiting_pong_since.map(|since| since + self.ws_pong_timeout)
+                        };
 
                         tokio::select! {
                             _ = &mut shutdown => {
@@ -1373,7 +1762,7 @@ impl Bot {
                                     Err(_) => break,
                                 }
                             }
-                            next_msg = read.next(), if pending_events.len() < queue_cap => {
+                            next_msg = read.next(), if !backpressured => {
                                 match next_msg {
                                     Some(Ok(WsMessage::Text(text))) => {
                                         awaiting_pong_since = None;
@@ -1428,7 +1817,7 @@ impl Bot {
                                     }
                                 }
                             }
-                            _ = ping_ticker.tick() => {
+                            _ = ping_ticker.tick(), if !backpressured => {
                                 match tokio::time::timeout(
                                     WS_WRITE_TIMEOUT,
                                     write.send(WsMessage::Ping(Bytes::from_static(b"iris-keepalive"))),
@@ -1466,6 +1855,13 @@ impl Bot {
                         }
                     }
 
+                    // Flush any buffered events into `event_tx` so close/error bursts are not lost.
+                    while let Some(ev) = pending_events.pop_front() {
+                        if event_tx.try_send(ev).is_err() {
+                            break;
+                        }
+                    }
+
                     // Only reset backoff once a connection proved healthy (>= 5s or valid frame),
                     // preventing connect-then-immediate-close spin loops.
                     if received_valid_frame || connected_at.elapsed() >= WS_STABLE_CONN_DURATION {
@@ -1474,10 +1870,6 @@ impl Bot {
                 }
                 Err(err) => {
                     tracing::error!(%err, %ws_url, "failed to connect to Iris WebSocket");
-                    if !jobs_started {
-                        bg_handles = self.spawn_scheduled_jobs(kv.clone(), &stop_tx);
-                        jobs_started = true;
-                    }
                 }
             }
 
@@ -1531,6 +1923,8 @@ impl Bot {
                 handle.abort();
             }
         }
+
+        self.fire_shutdown_hooks(kv).await;
 
         tracing::info!("Iris bot shut down cleanly");
         Ok(())
@@ -1588,6 +1982,7 @@ impl Bot {
                 if cfg.bot_id > 0 {
                     self.bot_id.store(cfg.bot_id, Ordering::Relaxed);
                 }
+                self.webhook_config_synced.store(true, Ordering::Release);
             }
             Err(err) => {
                 tracing::warn!(%err, "failed to fetch /config on webhook startup");
@@ -1608,7 +2003,7 @@ impl Bot {
         }
 
         let mut bg_handles = self.spawn_scheduled_jobs(kv.clone(), &stop_tx);
-        if self.scheduled_jobs.iter().any(|j| j.run_immediately) {
+        if self.has_immediate_scheduled_jobs() {
             tokio::task::yield_now().await;
         }
 
@@ -1740,6 +2135,7 @@ impl Bot {
                 handle.abort();
             }
         }
+        self.fire_shutdown_hooks(kv).await;
         Ok(())
     }
 
@@ -1781,7 +2177,7 @@ impl Bot {
             async move {
                 bot.dispatch_inner(c, &tracker).await?;
                 if let Some(first_err) = tracker.take_first() {
-                    return Err(Error::Message(first_err));
+                    return Err(first_err);
                 }
                 Ok(())
             }
@@ -1789,10 +2185,10 @@ impl Bot {
         .with_error_tracker(failed_mw.clone());
 
         if let Err(err) = next.run(ctx.clone()).await {
-            let already_emitted = inner_tracker
-                .take_first()
-                .is_some_and(|inner_msg| inner_msg == err.to_string());
-            if !already_emitted {
+            // Only emit a middleware error if the error originated inside middleware itself
+            // (not an inner handler error already reported to `on_error`, even if middleware
+            // wrapped it with `.with_context(...)`).
+            if !inner_tracker.was_reported() {
                 let mw_label = failed_mw
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1843,8 +2239,11 @@ impl Bot {
             || (self.allow_self_commands && ctx.event == EventKind::SelfMessage);
 
         if should_dispatch_commands {
+            let mut matched_help_or_cmd = false;
+
             if self.matches_help_trigger(ctx.command()) {
-                let help_text = format_default_help(ctx.app.commands());
+                matched_help_or_cmd = true;
+                let help_text = self.render_help_for(ctx.param(), ctx.app.commands());
                 if let Err(err) = ctx.reply(help_text).await {
                     self.emit_error_tracked(
                         "command",
@@ -1861,15 +2260,38 @@ impl Bot {
                 if !reg.command.matches_root(ctx.command(), &self.prefixes) {
                     continue;
                 }
+                matched_help_or_cmd = true;
                 self.dispatch_command(reg, &ctx, tracker).await;
             }
 
-            for trigger in &self.triggers {
-                if !trigger.matcher.matches(ctx.text()) {
-                    continue;
+            if !matched_help_or_cmd
+                && !self.unknown_command_handlers.is_empty()
+                && self.has_configured_prefix(ctx.command())
+            {
+                for handler in &self.unknown_command_handlers {
+                    self.invoke_with_middleware(
+                        "unknown_command",
+                        ctx.command(),
+                        &[],
+                        handler,
+                        ctx.clone(),
+                        tracker,
+                    )
+                    .await;
                 }
+            }
+
+            for trigger in &self.triggers {
+                let Some(caps) = trigger.matcher.captures(ctx.text()) else {
+                    continue;
+                };
+                let trigger_ctx = if caps.is_empty() {
+                    ctx.clone()
+                } else {
+                    ctx.with_captures(caps)
+                };
                 if !self
-                    .run_guards(&trigger.guards, &ctx, tracker)
+                    .run_guards(&trigger.guards, &trigger_ctx, tracker)
                     .await
                     .unwrap_or(false)
                 {
@@ -1880,7 +2302,7 @@ impl Bot {
                     &trigger.label,
                     &trigger.middlewares,
                     &trigger.handler,
-                    ctx.clone(),
+                    trigger_ctx,
                     tracker,
                 )
                 .await;
@@ -1888,6 +2310,57 @@ impl Bot {
         }
 
         Ok(())
+    }
+
+    fn has_configured_prefix(&self, token: &str) -> bool {
+        self.prefixes
+            .iter()
+            .any(|p| !p.is_empty() && token.starts_with(p.as_str()) && token.len() > p.len())
+    }
+
+    fn render_help_for(&self, param: Option<&str>, infos: &[CommandInfo]) -> String {
+        let query = param.map(str::trim).unwrap_or("");
+        if query.is_empty() {
+            return format_default_help(infos);
+        }
+        let target = query.split_whitespace().next().unwrap_or(query);
+        let stripped = self
+            .prefixes
+            .iter()
+            .filter(|p| !p.is_empty())
+            .find_map(|p| target.strip_prefix(p.as_str()))
+            .unwrap_or(target);
+
+        for reg in &self.commands {
+            if reg.command.hidden {
+                continue;
+            }
+            let name_match =
+                reg.command.name.eq_ignore_ascii_case(target)
+                    || reg.command.name.eq_ignore_ascii_case(stripped)
+                    || reg.command.aliases.iter().any(|a| {
+                        a.eq_ignore_ascii_case(target) || a.eq_ignore_ascii_case(stripped)
+                    })
+                    || reg
+                        .command
+                        .effective_triggers(&self.prefixes)
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(target));
+            if name_match {
+                return format_command_help(
+                    &reg.command,
+                    reg.group.as_deref(),
+                    reg.group_description.as_deref(),
+                    &self.prefixes,
+                );
+            }
+        }
+
+        format!(
+            "'{}' 명령어를 찾을 수 없습니다.\n\n{}",
+            target,
+            format_default_help(infos)
+        )
     }
 
     fn matches_help_trigger(&self, token: &str) -> bool {
@@ -1898,14 +2371,14 @@ impl Bot {
                 .iter()
                 .any(|p| !p.is_empty() && trigger.starts_with(p.as_str()));
 
-            if (!has_prefixes || trigger_has_prefix) && token == trigger {
+            if (!has_prefixes || trigger_has_prefix) && token.eq_ignore_ascii_case(trigger) {
                 return true;
             }
             if !trigger_has_prefix {
                 for prefix in &self.prefixes {
                     if !prefix.is_empty()
                         && let Some(rest) = token.strip_prefix(prefix.as_str())
-                        && rest == trigger
+                        && rest.eq_ignore_ascii_case(trigger)
                     {
                         return true;
                     }
@@ -1983,10 +2456,22 @@ impl Bot {
             .await;
         } else if !current_cmd.subcommands.is_empty() {
             let usage = current_cmd.format_group_usage(current_ctx.command());
-            if let Err(err) = current_ctx.reply(usage).await {
-                self.emit_error_tracked("command", &label, err, Some(current_ctx), Some(tracker))
-                    .await;
-            }
+            let usage_handler = into_chat_handler(move |c| {
+                let usage = usage.clone();
+                async move {
+                    c.reply(usage).await?;
+                    Ok(())
+                }
+            });
+            self.invoke_with_middleware(
+                "command",
+                &label,
+                &middlewares,
+                &usage_handler,
+                current_ctx,
+                tracker,
+            )
+            .await;
         }
     }
 
@@ -2038,6 +2523,7 @@ impl Bot {
                 EventKind::Deleted => handler.on_deleted(ctx.clone()).await,
                 EventKind::Feed => handler.on_feed(ctx.clone()).await,
                 EventKind::SelfMessage => handler.on_self_message(ctx.clone()).await,
+                EventKind::Unknown => handler.on_unknown(ctx.clone()).await,
                 _ => Ok(()),
             };
             if let Err(err) = res {
@@ -2137,24 +2623,54 @@ impl Bot {
         ctx: ChatContext,
         tracker: &DispatchErrorState,
     ) {
+        let handler_failed = Arc::new(AtomicBool::new(false));
+        let failed_mw = Arc::new(Mutex::new(None::<String>));
         let res = if middlewares.is_empty() {
-            handler(ctx.clone()).await
+            let r = handler(ctx.clone()).await;
+            if r.is_err() {
+                handler_failed.store(true, Ordering::Release);
+            }
+            r
         } else {
             let h = handler.clone();
-            let next = Next::new(middlewares.to_vec().into(), move |c| h(c));
+            let hf = handler_failed.clone();
+            let next = Next::new(middlewares.to_vec().into(), move |c| {
+                let h = h.clone();
+                let hf = hf.clone();
+                async move {
+                    let r = h(c).await;
+                    if r.is_err() {
+                        hf.store(true, Ordering::Release);
+                    }
+                    r
+                }
+            })
+            .with_error_tracker(failed_mw.clone());
             next.run(ctx.clone()).await
         };
 
         if let Err(err) = res {
-            if event == "command"
+            let from_handler = handler_failed.load(Ordering::Acquire);
+            if from_handler
+                && event == "command"
                 && self.reply_on_invalid_input
                 && let Error::InvalidInput(ref msg) = err
                 && let Err(reply_err) = ctx.reply(msg.clone()).await
             {
                 tracing::error!(%reply_err, command = label, "failed to send InvalidInput reply");
             }
-            self.emit_error_tracked(event, label, err, Some(ctx), Some(tracker))
-                .await;
+            if from_handler {
+                self.emit_error_tracked(event, label, err, Some(ctx), Some(tracker))
+                    .await;
+            } else {
+                let mw_label = failed_mw
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| "middleware".to_owned());
+                self.emit_error_tracked("middleware", &mw_label, err, Some(ctx), Some(tracker))
+                    .await;
+            }
         }
     }
 
@@ -2202,23 +2718,69 @@ impl Bot {
 
 #[derive(Default)]
 struct DispatchErrorState {
-    first_error: Mutex<Option<String>>,
+    reported: AtomicBool,
+    first_error: Mutex<Option<Error>>,
 }
 
 impl DispatchErrorState {
     fn record(&self, err: &Error) {
+        self.reported.store(true, Ordering::Release);
         let mut slot = self.first_error.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
-            *slot = Some(err.to_string());
+            *slot = Some(clone_error_for_middleware(err));
         }
     }
 
-    fn take_first(&self) -> Option<String> {
+    fn was_reported(&self) -> bool {
+        self.reported.load(Ordering::Acquire)
+    }
+
+    fn take_first(&self) -> Option<Error> {
         self.first_error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .take()
     }
+}
+
+fn clone_error_for_middleware(err: &Error) -> Error {
+    match err {
+        Error::InvalidInput(msg) => Error::InvalidInput(msg.clone()),
+        Error::Api { status, message } => Error::Api {
+            status: *status,
+            message: message.clone(),
+        },
+        Error::MissingState(name) => Error::MissingState(name),
+        Error::Media(msg) => Error::Media(msg.clone()),
+        Error::InvalidEndpoint { endpoint, reason } => Error::InvalidEndpoint {
+            endpoint: endpoint.clone(),
+            reason: reason.clone(),
+        },
+        Error::Context { context, source } => Error::Context {
+            context: context.clone(),
+            source: Box::new(clone_error_for_middleware(source)),
+        },
+        other => Error::Message(other.to_string()),
+    }
+}
+
+/// Compute the wait duration until the next wall-clock occurrence of `hour:minute` at
+/// `utc_offset_minutes` (always >= 1s).
+fn duration_until_next_daily_at(hour: u8, minute: u8, utc_offset_minutes: i32) -> Duration {
+    let now_utc_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let offset_secs = i64::from(utc_offset_minutes) * 60;
+    let local_secs = now_utc_secs + offset_secs;
+    let secs_per_day: i64 = 86_400;
+    let current_sec_of_day = local_secs.rem_euclid(secs_per_day);
+    let target_sec_of_day = i64::from(hour) * 3600 + i64::from(minute) * 60;
+    let mut delta = target_sec_of_day - current_sec_of_day;
+    if delta <= 0 {
+        delta += secs_per_day;
+    }
+    Duration::from_secs(delta.max(1) as u64)
 }
 
 fn validate_subcommands(parent_path: &str, subs: &[Command], conflicts: &mut Vec<String>) {
@@ -2345,10 +2907,40 @@ impl From<std::io::Error> for WebhookReadError {
     }
 }
 
+async fn wait_webhook_shutdown(stop_rx: &mut watch::Receiver<bool>) {
+    if *stop_rx.borrow() {
+        return;
+    }
+    while stop_rx.changed().await.is_ok() {
+        if *stop_rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+async fn read_with_deadline_or_stop(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: tokio::time::Instant,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> std::result::Result<usize, WebhookReadError> {
+    tokio::select! {
+        biased;
+        _ = wait_webhook_shutdown(stop_rx) => Err(WebhookReadError::Timeout),
+        res = tokio::time::timeout_at(deadline, stream.read(buf)) => match res {
+            Ok(Ok(n)) => Ok(n),
+            Ok(Err(err)) => Err(WebhookReadError::Io(err)),
+            Err(_) => Err(WebhookReadError::Timeout),
+        },
+    }
+}
+
 async fn read_chunked_body(
     stream: &mut TcpStream,
     initial: Vec<u8>,
     deadline: tokio::time::Instant,
+    stop_rx: &mut watch::Receiver<bool>,
 ) -> std::result::Result<Vec<u8>, WebhookReadError> {
     let mut raw = initial;
     let mut cursor = 0usize;
@@ -2364,9 +2956,7 @@ async fn read_chunked_body(
             if raw.len().saturating_sub(cursor) > 4096 {
                 return Err(WebhookReadError::BadRequest("chunk header line too long"));
             }
-            let n = tokio::time::timeout_at(deadline, stream.read(&mut tmp))
-                .await
-                .map_err(|_| WebhookReadError::Timeout)??;
+            let n = read_with_deadline_or_stop(stream, &mut tmp, deadline, stop_rx).await?;
             if n == 0 {
                 return Err(WebhookReadError::BadRequest(
                     "premature EOF in chunked body",
@@ -2390,9 +2980,7 @@ async fn read_chunked_body(
             let mut trailer_bytes = 0usize;
             loop {
                 while raw.len().saturating_sub(cursor) < 2 {
-                    let n = tokio::time::timeout_at(deadline, stream.read(&mut tmp))
-                        .await
-                        .map_err(|_| WebhookReadError::Timeout)??;
+                    let n = read_with_deadline_or_stop(stream, &mut tmp, deadline, stop_rx).await?;
                     if n == 0 {
                         return Err(WebhookReadError::BadRequest(
                             "premature EOF in chunked trailer",
@@ -2410,9 +2998,7 @@ async fn read_chunked_body(
                     if trailer_bytes + raw.len().saturating_sub(cursor) > MAX_WEBHOOK_HEADER_BYTES {
                         return Err(WebhookReadError::BadRequest("chunked trailers too large"));
                     }
-                    let n = tokio::time::timeout_at(deadline, stream.read(&mut tmp))
-                        .await
-                        .map_err(|_| WebhookReadError::Timeout)??;
+                    let n = read_with_deadline_or_stop(stream, &mut tmp, deadline, stop_rx).await?;
                     if n == 0 {
                         return Err(WebhookReadError::BadRequest(
                             "premature EOF in chunked trailer",
@@ -2434,9 +3020,7 @@ async fn read_chunked_body(
             .checked_add(2)
             .ok_or(WebhookReadError::PayloadTooLarge)?;
         while raw.len().saturating_sub(cursor) < needed {
-            let n = tokio::time::timeout_at(deadline, stream.read(&mut tmp))
-                .await
-                .map_err(|_| WebhookReadError::Timeout)??;
+            let n = read_with_deadline_or_stop(stream, &mut tmp, deadline, stop_rx).await?;
             if n == 0 {
                 return Err(WebhookReadError::BadRequest(
                     "premature EOF in chunked payload",
@@ -2473,20 +3057,23 @@ async fn handle_webhook_conn(
     let mut tmp = [0u8; 2048];
 
     let header_end = loop {
-        let n = match tokio::time::timeout_at(deadline, stream.read(&mut tmp)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(err)) => return Err(err),
-            Err(_) => {
-                let _ = write_http_json_timed(
-                    &mut stream,
-                    408,
-                    &json!({"error": "request timeout"}),
-                    io_timeout,
-                )
-                .await;
-                return Ok(());
-            }
-        };
+        let n =
+            match read_with_deadline_or_stop(&mut stream, &mut tmp, deadline, &mut stop_rx).await {
+                Ok(n) => n,
+                Err(WebhookReadError::Io(err)) => return Err(err),
+                Err(_) => {
+                    if !*stop_rx.borrow() {
+                        let _ = write_http_json_timed(
+                            &mut stream,
+                            408,
+                            &json!({"error": "request timeout"}),
+                            io_timeout,
+                        )
+                        .await;
+                    }
+                    return Ok(());
+                }
+            };
         if n == 0 {
             if !buf.is_empty() {
                 let _ = write_http_json_timed(
@@ -2666,6 +3253,17 @@ async fn handle_webhook_conn(
         return Ok(());
     }
 
+    if !is_chunked && content_length.is_none() {
+        write_http_json_timed(
+            &mut stream,
+            411,
+            &json!({"error": "Content-Length or Transfer-Encoding: chunked required"}),
+            io_timeout,
+        )
+        .await?;
+        return Ok(());
+    }
+
     let initial_body = buf[header_end..].to_vec();
     if expect_100_continue && (is_chunked || content_length.unwrap_or(0) > initial_body.len()) {
         match tokio::time::timeout(io_timeout, async {
@@ -2681,16 +3279,18 @@ async fn handle_webhook_conn(
     }
 
     let body = if is_chunked {
-        match read_chunked_body(&mut stream, initial_body, deadline).await {
+        match read_chunked_body(&mut stream, initial_body, deadline, &mut stop_rx).await {
             Ok(decoded) => decoded,
             Err(WebhookReadError::Timeout) => {
-                let _ = write_http_json_timed(
-                    &mut stream,
-                    408,
-                    &json!({"error": "request timeout"}),
-                    io_timeout,
-                )
-                .await;
+                if !*stop_rx.borrow() {
+                    let _ = write_http_json_timed(
+                        &mut stream,
+                        408,
+                        &json!({"error": "request timeout"}),
+                        io_timeout,
+                    )
+                    .await;
+                }
                 return Ok(());
             }
             Err(WebhookReadError::PayloadTooLarge) => {
@@ -2713,17 +3313,21 @@ async fn handle_webhook_conn(
         let expected_len = content_length.unwrap_or(0);
         let mut body = initial_body;
         while body.len() < expected_len {
-            let n = match tokio::time::timeout_at(deadline, stream.read(&mut tmp)).await {
-                Ok(Ok(n)) => n,
-                Ok(Err(err)) => return Err(err),
+            let n = match read_with_deadline_or_stop(&mut stream, &mut tmp, deadline, &mut stop_rx)
+                .await
+            {
+                Ok(n) => n,
+                Err(WebhookReadError::Io(err)) => return Err(err),
                 Err(_) => {
-                    let _ = write_http_json_timed(
-                        &mut stream,
-                        408,
-                        &json!({"error": "request timeout"}),
-                        io_timeout,
-                    )
-                    .await;
+                    if !*stop_rx.borrow() {
+                        let _ = write_http_json_timed(
+                            &mut stream,
+                            408,
+                            &json!({"error": "request timeout"}),
+                            io_timeout,
+                        )
+                        .await;
+                    }
                     return Ok(());
                 }
             };
@@ -2742,6 +3346,16 @@ async fn handle_webhook_conn(
         body.truncate(expected_len);
         body
     };
+
+    // If initial `/config` fetch failed on webhook startup, lazily sync once Iris is reachable.
+    if !bot.webhook_config_synced.load(Ordering::Acquire)
+        && let Ok(cfg) = bot.api.get_config().await
+    {
+        if cfg.bot_id > 0 {
+            bot.bot_id.store(cfg.bot_id, Ordering::Relaxed);
+        }
+        bot.webhook_config_synced.store(true, Ordering::Release);
+    }
 
     let raw_event: RawIrisEvent = match serde_json::from_slice(&body) {
         Ok(ev) => ev,
@@ -2839,6 +3453,7 @@ async fn write_http_json(stream: &mut TcpStream, status: u16, body: &Value) -> s
         401 => "Unauthorized",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        411 => "Length Required",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",

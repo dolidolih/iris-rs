@@ -140,6 +140,31 @@ impl KvStore {
         Ok(value)
     }
 
+    /// Fallible atomic read-modify-write under `key` inside a `BEGIN IMMEDIATE` transaction.
+    ///
+    /// If `f` returns `Err(...)`, the transaction is automatically rolled back and nothing is
+    /// written to SQLite.
+    pub fn try_update<T, R, F>(&self, key: &str, f: F) -> Result<R>
+    where
+        T: Serialize + DeserializeOwned + Default,
+        F: FnOnce(&mut T) -> Result<R>,
+    {
+        let conn = self.lock()?;
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let mut value: T = match Self::get_raw_with_conn(&tx, key)? {
+            Some(raw) => serde_json::from_value(raw)?,
+            None => T::default(),
+        };
+        let out = f(&mut value)?;
+        let json_str = serde_json::to_string(&value)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO kv_pairs (key, value) VALUES (?1, ?2)",
+            params![key, json_str],
+        )?;
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// Retrieve the raw [`serde_json::Value`] for a key.
     ///
     /// Returns an error if the stored value is corrupted / invalid JSON rather than
@@ -376,6 +401,45 @@ impl KvStore {
         self.run_blocking(move |kv| kv.update(&key, f)).await
     }
 
+    /// Async non-blocking variant of [`KvStore::try_update`].
+    pub async fn try_update_async<T, R, F>(&self, key: impl Into<String>, f: F) -> Result<R>
+    where
+        T: Serialize + DeserializeOwned + Default + Send + 'static,
+        R: Send + 'static,
+        F: FnOnce(&mut T) -> Result<R> + Send + 'static,
+    {
+        let key = key.into();
+        self.run_blocking(move |kv| kv.try_update(&key, f)).await
+    }
+
+    /// Async non-blocking variant of [`KvStore::get_raw`].
+    pub async fn get_raw_async(&self, key: impl Into<String>) -> Result<Option<Value>> {
+        let key = key.into();
+        self.run_blocking(move |kv| kv.get_raw(&key)).await
+    }
+
+    /// Async non-blocking variant of [`KvStore::ensure_defaults`].
+    pub async fn ensure_defaults_async(&self) -> Result<()> {
+        self.run_blocking(|kv| kv.ensure_defaults()).await
+    }
+
+    /// Async non-blocking variant of [`KvStore::kakaolink_config`].
+    pub async fn kakaolink_config_async(&self) -> Result<Option<KakaoLinkConfig>> {
+        self.run_blocking(|kv| kv.kakaolink_config()).await
+    }
+
+    /// Async non-blocking variant of [`KvStore::set_kakaolink_config`].
+    pub async fn set_kakaolink_config_async(
+        &self,
+        app_key: impl Into<String>,
+        origin: impl Into<String>,
+    ) -> Result<()> {
+        let app_key = app_key.into();
+        let origin = origin.into();
+        self.run_blocking(move |kv| kv.set_kakaolink_config(app_key, origin))
+            .await
+    }
+
     /// Async non-blocking variant of [`KvStore::put`].
     pub async fn put_async<T>(&self, key: impl Into<String>, value: &T) -> Result<()>
     where
@@ -520,18 +584,85 @@ impl KvStore {
 
     fn list_keys_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
         let conn = self.lock()?;
-        let pattern = format!("{}%", escape_like(prefix));
-        let mut stmt = conn
-            .prepare(r"SELECT key FROM kv_pairs WHERE key LIKE ?1 ESCAPE '\' ORDER BY key ASC")?;
-        let rows = stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?;
+        if prefix.is_empty() {
+            return self.list_keys();
+        }
         let mut keys = Vec::new();
-        for k in rows {
-            let full = k?;
-            if let Some(stripped) = full.strip_prefix(prefix) {
-                keys.push(stripped.to_owned());
+        if let Some(upper) = next_lexicographical_prefix(prefix) {
+            let mut stmt = conn.prepare(
+                "SELECT key FROM kv_pairs WHERE key >= ?1 AND key < ?2 ORDER BY key ASC",
+            )?;
+            let rows = stmt.query_map(params![prefix, upper], |row| row.get::<_, String>(0))?;
+            for k in rows {
+                let full = k?;
+                if let Some(stripped) = full.strip_prefix(prefix) {
+                    keys.push(stripped.to_owned());
+                }
+            }
+        } else {
+            let mut stmt =
+                conn.prepare("SELECT key FROM kv_pairs WHERE key >= ?1 ORDER BY key ASC")?;
+            let rows = stmt.query_map(params![prefix], |row| row.get::<_, String>(0))?;
+            for k in rows {
+                let full = k?;
+                if let Some(stripped) = full.strip_prefix(prefix) {
+                    keys.push(stripped.to_owned());
+                }
             }
         }
         Ok(keys)
+    }
+
+    fn list_entries_with_prefix<T: DeserializeOwned>(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, T)>> {
+        let conn = self.lock()?;
+        let mut entries = Vec::new();
+        let pairs: Vec<(String, String)> = if prefix.is_empty() {
+            let mut stmt = conn.prepare("SELECT key, value FROM kv_pairs ORDER BY key ASC")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        } else if let Some(upper) = next_lexicographical_prefix(prefix) {
+            let mut stmt = conn.prepare(
+                "SELECT key, value FROM kv_pairs WHERE key >= ?1 AND key < ?2 ORDER BY key ASC",
+            )?;
+            let rows = stmt.query_map(params![prefix, upper], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt =
+                conn.prepare("SELECT key, value FROM kv_pairs WHERE key >= ?1 ORDER BY key ASC")?;
+            let rows = stmt.query_map(params![prefix], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for (full, raw) in pairs {
+            if let Some(stripped) = full.strip_prefix(prefix) {
+                let val: T = serde_json::from_str(&raw)?;
+                entries.push((stripped.to_owned(), val));
+            }
+        }
+        Ok(entries)
+    }
+
+    fn delete_keys_with_prefix(&self, prefix: &str) -> Result<usize> {
+        let conn = self.lock()?;
+        let affected = if prefix.is_empty() {
+            conn.execute("DELETE FROM kv_pairs", [])?
+        } else if let Some(upper) = next_lexicographical_prefix(prefix) {
+            conn.execute(
+                "DELETE FROM kv_pairs WHERE key >= ?1 AND key < ?2",
+                params![prefix, upper],
+            )?
+        } else {
+            conn.execute("DELETE FROM kv_pairs WHERE key >= ?1", params![prefix])?
+        };
+        Ok(affected)
     }
 }
 
@@ -601,9 +732,28 @@ impl NamespacedKv {
         self.store.update(&self.full_key(key), f)
     }
 
+    /// Fallible atomic read-modify-write of a namespaced key (rolls back on `Err`).
+    pub fn try_update<T, R, F>(&self, key: &str, f: F) -> Result<R>
+    where
+        T: Serialize + DeserializeOwned + Default,
+        F: FnOnce(&mut T) -> Result<R>,
+    {
+        self.store.try_update(&self.full_key(key), f)
+    }
+
     /// List all keys within this namespace (with the namespace prefix stripped, in sorted order).
     pub fn list_keys(&self) -> Result<Vec<String>> {
         self.store.list_keys_with_prefix(&self.prefix)
+    }
+
+    /// List and deserialize all `(key, value)` pairs within this namespace.
+    pub fn entries<T: DeserializeOwned>(&self) -> Result<Vec<(String, T)>> {
+        self.store.list_entries_with_prefix(&self.prefix)
+    }
+
+    /// Delete every key inside this namespace. Returns the number of rows removed.
+    pub fn clear(&self) -> Result<usize> {
+        self.store.delete_keys_with_prefix(&self.prefix)
     }
 
     /// Async non-blocking variant of [`NamespacedKv::get`].
@@ -612,6 +762,11 @@ impl NamespacedKv {
         T: DeserializeOwned + Send + 'static,
     {
         self.store.get_async(self.full_key(key)).await
+    }
+
+    /// Async non-blocking variant of [`NamespacedKv::get_raw`].
+    pub async fn get_raw_async(&self, key: &str) -> Result<Option<Value>> {
+        self.store.get_raw_async(self.full_key(key)).await
     }
 
     /// Async non-blocking variant of [`NamespacedKv::get_or_default`].
@@ -641,6 +796,16 @@ impl NamespacedKv {
         self.store.update_async(self.full_key(key), f).await
     }
 
+    /// Async non-blocking variant of [`NamespacedKv::try_update`].
+    pub async fn try_update_async<T, R, F>(&self, key: &str, f: F) -> Result<R>
+    where
+        T: Serialize + DeserializeOwned + Default + Send + 'static,
+        R: Send + 'static,
+        F: FnOnce(&mut T) -> Result<R> + Send + 'static,
+    {
+        self.store.try_update_async(self.full_key(key), f).await
+    }
+
     /// Async non-blocking variant of [`NamespacedKv::list_keys`].
     pub async fn list_keys_async(&self) -> Result<Vec<String>> {
         let prefix = self.prefix.clone();
@@ -648,6 +813,42 @@ impl NamespacedKv {
             .run_blocking(move |kv| kv.list_keys_with_prefix(&prefix))
             .await
     }
+
+    /// Async non-blocking variant of [`NamespacedKv::entries`].
+    pub async fn entries_async<T>(&self) -> Result<Vec<(String, T)>>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        let prefix = self.prefix.clone();
+        self.store
+            .run_blocking(move |kv| kv.list_entries_with_prefix(&prefix))
+            .await
+    }
+
+    /// Async non-blocking variant of [`NamespacedKv::clear`].
+    pub async fn clear_async(&self) -> Result<usize> {
+        let prefix = self.prefix.clone();
+        self.store
+            .run_blocking(move |kv| kv.delete_keys_with_prefix(&prefix))
+            .await
+    }
+}
+
+/// Compute the exclusive upper bound for a UTF-8 binary-collated prefix range scan
+/// (`key >= prefix AND key < upper`), exploiting the SQLite primary key index.
+fn next_lexicographical_prefix(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        let mut next_u32 = u32::from(last).saturating_add(1);
+        while next_u32 <= u32::from(char::MAX) {
+            if let Some(next_ch) = char::from_u32(next_u32) {
+                chars.push(next_ch);
+                return Some(chars.into_iter().collect());
+            }
+            next_u32 += 1;
+        }
+    }
+    None
 }
 
 fn escape_like(input: &str) -> String {

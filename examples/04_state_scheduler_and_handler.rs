@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use iris_rs::guard::BoxFuture;
 use iris_rs::prelude::*;
 
 #[derive(Clone)]
@@ -50,6 +49,7 @@ async fn main() -> Result<()> {
 
     let bot = Client::builder(&iris_url)?
         .prefix("!")
+        .reply_on_invalid_input(true)
         .with_state(metrics)
         .event_handler(AuditHandler)
         .command(
@@ -62,6 +62,10 @@ async fn main() -> Result<()> {
             })
             .desc("봇 메시지 수신 통계"),
         )
+        .daily_at_kst("morning-heartbeat", 9, 0, |_app| async move {
+            tracing::info!("09:00 KST daily job triggered");
+            Ok(())
+        })
         .every("heartbeat", Duration::from_secs(300), |app| async move {
             if let Ok(status) = app.api().process_status().await {
                 tracing::info!(
@@ -72,13 +76,11 @@ async fn main() -> Result<()> {
             }
             Ok(())
         })
+        .on_shutdown(|_app| async move {
+            tracing::info!("Bot shutting down gracefully");
+            Ok(())
+        })
         .on_error(|err| async move {
-            if let Error::InvalidInput(msg) = err.error.as_ref()
-                && let Some(chat) = &err.chat
-            {
-                let _ = chat.reply(msg.clone()).await;
-                return Ok(());
-            }
             tracing::error!(
                 event = %err.event,
                 handler = %err.handler,

@@ -1,6 +1,6 @@
 //! Iris server endpoint parsing and normalization.
 //!
-//! Accepts bare `IP:PORT` (like `irispy-client`, e.g. `"172.30.10.66:3000"`),
+//! Accepts bare `IP:PORT` (like `irispy-client`, e.g. `"192.0.2.10:3000"`),
 //! hostnames (`"localhost:3000"`, `"iris.local:3000"`), or full `http://`,
 //! `https://`, `ws://`, `wss://` URLs.
 
@@ -96,7 +96,7 @@ impl IrisEndpoint {
         if !has_scheme && port.is_none() {
             return Err(Error::InvalidEndpoint {
                 endpoint: raw.to_string(),
-                reason: "bare Iris endpoint must include a port, e.g. '172.30.10.66:3000'".into(),
+                reason: "bare Iris endpoint must include a port, e.g. '192.0.2.10:3000'".into(),
             });
         }
 

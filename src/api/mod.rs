@@ -103,11 +103,11 @@ impl IrisApi {
     /// Configure the TCP connect timeout (default: 10 seconds).
     ///
     /// Rebuilds the internal `reqwest::Client` when not using a custom client supplied
-    /// via [`IrisApi::with_client`].
+    /// via [`IrisApi::with_client`]. Has no effect when a custom client is in use.
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
         let timeout = timeout.max(Duration::from_millis(100));
-        self.connect_timeout = timeout;
         if !self.custom_client {
+            self.connect_timeout = timeout;
             self.http = Client::builder()
                 .connect_timeout(timeout)
                 .build()
@@ -222,6 +222,17 @@ impl IrisApi {
         let mut encoded = Vec::with_capacity(images.len());
         for img in images {
             let resolved = img.resolve(self, MediaKind::Image).await?;
+            if resolved.kind != MediaKind::Image {
+                return Err(Error::InvalidInput(format!(
+                    "reply_images expects image inputs, got {:?} ({})",
+                    resolved.kind,
+                    resolved
+                        .name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unnamed")
+                )));
+            }
             encoded.push(resolved.to_image_element());
         }
 
@@ -582,6 +593,9 @@ impl IrisApi {
         direction: &str,
         n: u32,
     ) -> Result<Option<RawIrisEvent>> {
+        if n == 0 {
+            return Err(Error::InvalidInput("n must be >= 1".into()));
+        }
         let val: Option<Value> = self
             .get_payload(&format!("/chat/{log_id}/{direction}/{n}"))
             .await?;
@@ -863,12 +877,17 @@ mod tests {
             "x-custom-iris-test",
             reqwest::header::HeaderValue::from_static("preserved"),
         );
+        let default_api = IrisApi::new(IrisEndpoint::parse(&addr.to_string()).unwrap())
+            .with_connect_timeout(Duration::from_secs(3));
+        assert_eq!(default_api.connect_timeout(), Duration::from_secs(3));
+
         let custom = Client::builder().default_headers(headers).build().unwrap();
         let api = IrisApi::with_client(IrisEndpoint::parse(&addr.to_string()).unwrap(), custom)
             .with_timeout(Duration::from_secs(5))
             .with_connect_timeout(Duration::from_secs(3));
         assert_eq!(api.timeout(), Duration::from_secs(5));
-        assert_eq!(api.connect_timeout(), Duration::from_secs(3));
+        // Custom `reqwest::Client` is preserved without rebuilding, so `connect_timeout()` does not lie.
+        assert_eq!(api.connect_timeout(), Duration::from_secs(10));
 
         let cfg = api.get_config().await.unwrap();
         assert_eq!(cfg.bot_name, "custom-ok");

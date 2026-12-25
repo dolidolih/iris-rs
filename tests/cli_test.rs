@@ -379,5 +379,71 @@ async fn test_cli_adhoc_commands_against_mock_server() -> Result<()> {
     let dot_toml = std::fs::read_to_string(dot_dir.join("Cargo.toml"))?;
     assert!(dot_toml.contains(r#"name = "cool-kakao-bot""#));
 
+    // 16. --quiet suppresses text stdout, --json works on llms/schema/service, and -qf=json formats parse errors as JSON
+    let quiet_send = Command::new(bin_path())
+        .args(["--url", &url, "--quiet", "send", "2001", "quiet-msg"])
+        .output()
+        .await?;
+    assert!(quiet_send.status.success());
+    assert!(quiet_send.stdout.is_empty());
+
+    let llms_json = Command::new(bin_path())
+        .args(["--json", "llms"])
+        .output()
+        .await?;
+    assert!(llms_json.status.success());
+    let llms_val: Value = serde_json::from_slice(&llms_json.stdout)?;
+    assert!(
+        llms_val["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("iris-rs")
+    );
+
+    let schema_json = Command::new(bin_path())
+        .args(["--json", "schema"])
+        .output()
+        .await?;
+    assert!(schema_json.status.success());
+    let schema_val: Value = serde_json::from_slice(&schema_json.stdout)?;
+    assert!(
+        schema_val["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("db1.chat_logs")
+    );
+
+    let user_svc = Command::new(bin_path())
+        .args([
+            "--json",
+            "service",
+            "create",
+            "--dry-run",
+            "--user-service",
+            "--no-endpoint-arg",
+            "--endpoint",
+            "127.0.0.1:3000",
+            "--name",
+            "userbot",
+        ])
+        .output()
+        .await?;
+    assert!(user_svc.status.success());
+    let svc_val: Value = serde_json::from_slice(&user_svc.stdout)?;
+    assert_eq!(svc_val["user_service"], true);
+    let unit_text = svc_val["unit"].as_str().unwrap_or("");
+    assert!(unit_text.contains("Type=simple"));
+    assert!(unit_text.contains("NoNewPrivileges=true"));
+    assert!(unit_text.contains("WantedBy=default.target"));
+    assert!(!unit_text.contains("User="));
+
+    let bad_parse = Command::new(bin_path())
+        .args(["-qf=json", "config", "set", "bogus", "1"])
+        .output()
+        .await?;
+    assert!(!bad_parse.status.success());
+    let bad_err: Value = serde_json::from_slice(&bad_parse.stderr)?;
+    assert!(bad_err["error"].is_string());
+
     Ok(())
 }

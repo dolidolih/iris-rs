@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -65,6 +66,75 @@ impl RecordedReply {
             None
         }
     }
+
+    /// Decode the primary binary payload for a media reply (`image`, `image_multiple`,
+    /// `video`, `audio`, `file`), returning `None` for plain text replies or invalid base64.
+    pub fn media_bytes(&self) -> Option<Vec<u8>> {
+        if self.reply_type == "text" {
+            return None;
+        }
+        decode_media_value(&self.data)
+    }
+
+    /// Decode every binary payload carried by this reply (e.g. every image in `image_multiple`).
+    pub fn media_all_bytes(&self) -> Vec<Vec<u8>> {
+        if self.reply_type == "text" {
+            return Vec::new();
+        }
+        match &self.data {
+            Value::Array(items) => items.iter().filter_map(decode_media_value).collect(),
+            other => decode_media_value(other).into_iter().collect(),
+        }
+    }
+
+    /// Extract the filename (`name`) carried by a named media reply (`video`, `audio`, `file`,
+    /// or named image object inside `image_multiple`).
+    pub fn media_filename(&self) -> Option<&str> {
+        match &self.data {
+            Value::Object(map) => map.get("name").and_then(Value::as_str),
+            Value::Array(items) => items
+                .first()
+                .and_then(Value::as_object)
+                .and_then(|map| map.get("name"))
+                .and_then(Value::as_str),
+            _ => None,
+        }
+    }
+}
+
+fn decode_media_value(val: &Value) -> Option<Vec<u8>> {
+    match val {
+        Value::String(b64) => base64::engine::general_purpose::STANDARD.decode(b64).ok(),
+        Value::Object(map) => map
+            .get("b64")
+            .or_else(|| map.get("data"))
+            .and_then(Value::as_str)
+            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok()),
+        Value::Array(items) => items.first().and_then(decode_media_value),
+        _ => None,
+    }
+}
+
+/// A handler or middleware error recorded by [`TestApp`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedError {
+    pub event_kind: String,
+    pub handler: String,
+    pub message: String,
+    pub room_id: Option<i64>,
+    pub sender_id: Option<i64>,
+}
+
+/// A KakaoLink template send captured offline by [`MockIrisServer`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedKakaoLink {
+    pub app_key: String,
+    pub validation_action: String,
+    pub template_id: Option<i64>,
+    pub template_args: Value,
+    pub receiver: Value,
+    pub receiver_id: Option<i64>,
+    pub receiver_title: Option<String>,
 }
 
 /// Collection of replies captured during a single [`TestApp::send`] call.
@@ -148,6 +218,7 @@ pub struct TestMessage {
     pub prev_id: Option<i64>,
     pub thread_id: Option<i64>,
     pub extension: Option<MessageExtension>,
+    pub is_mine: Option<bool>,
 }
 
 impl TestMessage {
@@ -167,7 +238,25 @@ impl TestMessage {
             prev_id: None,
             thread_id: None,
             extension: None,
+            is_mine: None,
         }
+    }
+
+    /// Create a self-authored message (`origin = "WRITE"`, `sender_id = 999_999`, `v.isMine = true`).
+    pub fn self_message(msg: impl Into<String>) -> Self {
+        let mut m = Self::new(msg).from(999_999, "TestBot").origin("WRITE");
+        m.is_mine = Some(true);
+        m
+    }
+
+    /// Create a KakaoTalk feed event (`type = 0`, `origin = "FEED"`) with `feedType` set.
+    pub fn feed(feed_type: i32, mut payload: Value) -> Self {
+        if let Value::Object(ref mut map) = payload {
+            map.insert("feedType".into(), json!(feed_type));
+        } else {
+            payload = json!({ "feedType": feed_type });
+        }
+        Self::new(payload.to_string()).msg_type(0).origin("FEED")
     }
 
     pub fn id(mut self, id: i64) -> Self {
@@ -256,6 +345,54 @@ impl TestMessage {
         self
     }
 
+    /// Turn this message into a multi-photo message (`type = 27`) with `imageUrls`.
+    pub fn with_image_urls<I, S>(mut self, urls: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.msg_type = 27;
+        let list: Vec<String> = urls.into_iter().map(Into::into).collect();
+        self.attachment = json!({ "imageUrls": list });
+        self
+    }
+
+    /// Turn this message into a file attachment message (`type = 18`).
+    pub fn with_file(mut self, name: impl Into<String>, size: u64, url: impl Into<String>) -> Self {
+        self.msg_type = 18;
+        self.attachment = json!({
+            "name": name.into(),
+            "size": size,
+            "url": url.into(),
+        });
+        self
+    }
+
+    /// Attach KakaoTalk mention metadata (`attachment.mentions`) for the given user IDs.
+    pub fn with_mentions<I>(mut self, user_ids: I) -> Self
+    where
+        I: IntoIterator<Item = i64>,
+    {
+        if !self.attachment.is_object() {
+            self.attachment = Value::Object(serde_json::Map::new());
+        }
+        let mentions: Vec<Value> = user_ids
+            .into_iter()
+            .enumerate()
+            .map(|(idx, uid)| json!({ "user_id": uid, "len": 1, "at": [idx + 1] }))
+            .collect();
+        if let Value::Object(ref mut map) = self.attachment {
+            map.insert("mentions".into(), Value::Array(mentions));
+        }
+        self
+    }
+
+    /// Explicitly set `v.isMine` on the synthetic event payload.
+    pub fn is_mine(mut self, mine: bool) -> Self {
+        self.is_mine = Some(mine);
+        self
+    }
+
     /// Attach an Iris v0.36+ `extension` metadata block.
     pub fn extension(mut self, ext: MessageExtension) -> Self {
         self.extension = Some(ext);
@@ -265,7 +402,11 @@ impl TestMessage {
     /// Convert into a wire-format [`RawIrisEvent`].
     pub fn into_raw_event(self, default_id: i64) -> RawIrisEvent {
         let id = self.id.unwrap_or(default_id);
-        let v = json!({ "origin": self.origin, "enc": 31 }).to_string();
+        let mut v_obj = json!({ "origin": self.origin, "enc": 31 });
+        if let Some(mine) = self.is_mine {
+            v_obj["isMine"] = json!(mine);
+        }
+        let v = v_obj.to_string();
         let attachment_str = self.attachment.to_string();
         let mut raw = json!({
             "_id": id.to_string(),
@@ -338,6 +479,17 @@ struct MockState {
     legacy_endpoints_404: bool,
     /// Number of upcoming GET requests to fail with HTTP 503 before succeeding (for retry tests).
     fail_next_gets_503: u32,
+    /// Table name substrings for which `POST /query` returns `SQLITE_ERROR: no such table: <tbl>`.
+    missing_table_errors: Vec<String>,
+    /// Captured KakaoLink template sends via mock `POST /picker/send`.
+    kakaolinks: Vec<RecordedKakaoLink>,
+    /// Pending mock KakaoLink picker sessions keyed by `short_key`:
+    /// `(app_key, validation_action, validation_params_json)`.
+    pending_kakaolink_pickers: HashMap<String, (String, String, Value)>,
+    /// Optional forced HTTP error `(status, body)` returned by mock `POST /picker/link`.
+    fail_kakaolink_picker_status: Option<(u16, String)>,
+    /// Counter of mock `POST /v1/auth/tgt` calls (KakaoLink logins).
+    kakaolink_login_count: u32,
     ws_subscribers: u32,
     pongs_received: u32,
     query_count: u32,
@@ -616,6 +768,43 @@ impl MockIrisServer {
     pub fn ws_subscribers(&self) -> u32 {
         self.state.lock().unwrap().ws_subscribers
     }
+
+    /// Simulate a missing SQLite table (`SQLITE_ERROR: no such table: <table>`) on `POST /query`
+    /// whenever the SQL references `table_substr` (e.g. `"db2.friends"`).
+    pub fn simulate_missing_table(&self, table_substr: impl Into<String>) {
+        self.state
+            .lock()
+            .unwrap()
+            .missing_table_errors
+            .push(table_substr.into());
+    }
+
+    /// Clear all simulated missing-table errors.
+    pub fn clear_missing_tables(&self) {
+        self.state.lock().unwrap().missing_table_errors.clear();
+    }
+
+    /// Force mock KakaoLink `POST /picker/link` to return a specific HTTP error status/body
+    /// (or pass `None` to restore normal mock picker responses).
+    pub fn set_fail_kakaolink_picker_status(&self, failure: Option<(u16, String)>) {
+        self.state.lock().unwrap().fail_kakaolink_picker_status = failure;
+    }
+
+    /// Number of mock KakaoLink TGT login requests (`POST /v1/auth/tgt`) received.
+    pub fn kakaolink_login_count(&self) -> u32 {
+        self.state.lock().unwrap().kakaolink_login_count
+    }
+
+    /// Snapshot all recorded offline KakaoLink template sends.
+    pub fn recorded_kakaolinks(&self) -> Vec<RecordedKakaoLink> {
+        self.state.lock().unwrap().kakaolinks.clone()
+    }
+
+    /// Take and clear all recorded offline KakaoLink template sends.
+    pub fn drain_kakaolinks(&self) -> Vec<RecordedKakaoLink> {
+        let mut st = self.state.lock().unwrap();
+        std::mem::take(&mut st.kakaolinks)
+    }
 }
 
 impl Drop for MockIrisServer {
@@ -630,6 +819,7 @@ impl Drop for MockIrisServer {
 pub struct TestApp {
     bot: Bot,
     server: MockIrisServer,
+    errors: Arc<Mutex<Vec<RecordedError>>>,
 }
 
 impl TestApp {
@@ -638,22 +828,70 @@ impl TestApp {
         let server = MockIrisServer::start().await?;
         let kv = KvStore::in_memory()?;
         kv.ensure_defaults()?;
-        let bot = bot
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let err_sink = Arc::clone(&errors);
+        #[allow(unused_mut)]
+        let mut bot = bot
             .with_endpoint(server.endpoint().clone())
             .kv(kv)
-            .auto_fetch_long_message(false);
+            .auto_fetch_long_message(false)
+            .on_error(move |err_ctx| {
+                let sink = Arc::clone(&err_sink);
+                async move {
+                    sink.lock().unwrap().push(RecordedError {
+                        event_kind: err_ctx.event.clone(),
+                        handler: err_ctx.handler.clone(),
+                        message: err_ctx.error.to_string(),
+                        room_id: err_ctx.chat.as_ref().map(|c| c.room.id),
+                        sender_id: err_ctx.chat.as_ref().map(|c| c.sender.id),
+                    });
+                    Ok(())
+                }
+            });
+        #[cfg(feature = "kakaolink")]
+        {
+            bot = bot.with_kakaolink_mock_base(server.endpoint().http_base());
+        }
         bot.set_bot_id(999_999);
-        Ok(Self { bot, server })
+        Ok(Self {
+            bot,
+            server,
+            errors,
+        })
     }
 
     /// Attach `bot` to a fresh [`MockIrisServer`], keeping `bot`'s existing [`KvStore`].
     pub async fn with_existing_kv(bot: Bot) -> Result<Self> {
         let server = MockIrisServer::start().await?;
-        let bot = bot
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let err_sink = Arc::clone(&errors);
+        #[allow(unused_mut)]
+        let mut bot = bot
             .with_endpoint(server.endpoint().clone())
-            .auto_fetch_long_message(false);
+            .auto_fetch_long_message(false)
+            .on_error(move |err_ctx| {
+                let sink = Arc::clone(&err_sink);
+                async move {
+                    sink.lock().unwrap().push(RecordedError {
+                        event_kind: err_ctx.event.clone(),
+                        handler: err_ctx.handler.clone(),
+                        message: err_ctx.error.to_string(),
+                        room_id: err_ctx.chat.as_ref().map(|c| c.room.id),
+                        sender_id: err_ctx.chat.as_ref().map(|c| c.sender.id),
+                    });
+                    Ok(())
+                }
+            });
+        #[cfg(feature = "kakaolink")]
+        {
+            bot = bot.with_kakaolink_mock_base(server.endpoint().http_base());
+        }
         bot.set_bot_id(999_999);
-        Ok(Self { bot, server })
+        Ok(Self {
+            bot,
+            server,
+            errors,
+        })
     }
 
     pub fn bot(&self) -> &Bot {
@@ -666,6 +904,32 @@ impl TestApp {
 
     pub fn kv(&self) -> &KvStore {
         self.bot.kv_store()
+    }
+
+    /// Snapshot all recorded handler/middleware errors captured since the last `take_errors()`.
+    pub fn errors(&self) -> Vec<RecordedError> {
+        self.errors.lock().unwrap().clone()
+    }
+
+    /// Take and clear all recorded handler/middleware errors.
+    pub fn take_errors(&self) -> Vec<RecordedError> {
+        let mut guard = self.errors.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+
+    /// Return the most recent recorded handler/middleware error, if any.
+    pub fn last_error(&self) -> Option<RecordedError> {
+        self.errors.lock().unwrap().last().cloned()
+    }
+
+    /// Snapshot all offline KakaoLink template sends recorded by [`MockIrisServer`].
+    pub fn recorded_kakaolinks(&self) -> Vec<RecordedKakaoLink> {
+        self.server.recorded_kakaolinks()
+    }
+
+    /// Take and clear all offline KakaoLink template sends recorded by [`MockIrisServer`].
+    pub fn drain_kakaolinks(&self) -> Vec<RecordedKakaoLink> {
+        self.server.drain_kakaolinks()
     }
 
     /// Add `user_id` to the test bot's `admin` list.
@@ -734,6 +998,19 @@ impl TestApp {
         user_id: i64,
         name: impl Into<String>,
     ) -> Result<RecordedReplies> {
+        self.trigger_new_member_in_room(2001, "TestRoom", user_id, name)
+            .await
+    }
+
+    /// Trigger a member-join event (`origin = "NEWMEM"`, `EventKind::NewMember`)
+    /// in a specific room and return every reply sent.
+    pub async fn trigger_new_member_in_room(
+        &self,
+        room_id: i64,
+        room_name: impl Into<String>,
+        user_id: i64,
+        name: impl Into<String>,
+    ) -> Result<RecordedReplies> {
         let name = name.into();
         let feed = json!({
             "feedType": 4,
@@ -742,6 +1019,7 @@ impl TestApp {
         .to_string();
         self.send(
             TestMessage::new(feed)
+                .in_room(room_id, room_name)
                 .from(user_id, name)
                 .msg_type(0)
                 .origin("NEWMEM"),
@@ -756,6 +1034,19 @@ impl TestApp {
         user_id: i64,
         name: impl Into<String>,
     ) -> Result<RecordedReplies> {
+        self.trigger_del_member_in_room(2001, "TestRoom", user_id, name)
+            .await
+    }
+
+    /// Trigger a member-leave event (`origin = "DELMEM"`, `EventKind::DelMember`)
+    /// in a specific room and return every reply sent.
+    pub async fn trigger_del_member_in_room(
+        &self,
+        room_id: i64,
+        room_name: impl Into<String>,
+        user_id: i64,
+        name: impl Into<String>,
+    ) -> Result<RecordedReplies> {
         let name = name.into();
         let feed = json!({
             "feedType": 2,
@@ -764,6 +1055,7 @@ impl TestApp {
         .to_string();
         self.send(
             TestMessage::new(feed)
+                .in_room(room_id, room_name)
                 .from(user_id, name)
                 .msg_type(0)
                 .origin("DELMEM"),
@@ -812,6 +1104,63 @@ impl TestApp {
     pub async fn trigger_ready(&self) -> Result<RecordedReplies> {
         self.server.drain_replies();
         self.bot.trigger_ready().await?;
+        Ok(RecordedReplies::new(self.server.drain_replies()))
+    }
+
+    /// Deterministically fire all registered `on_shutdown` closures and `EventHandler::on_shutdown`
+    /// callbacks against this test bot, returning every reply sent.
+    pub async fn trigger_shutdown(&self) -> Result<RecordedReplies> {
+        self.server.drain_replies();
+        self.bot.trigger_shutdown().await?;
+        Ok(RecordedReplies::new(self.server.drain_replies()))
+    }
+
+    /// Deliver `msg` through the bot's real built-in HTTP/1.1 webhook server (`serve_webhook_listener`),
+    /// exercising JSON parsing, secret validation (if configured via `secret`), and dispatch end-to-end.
+    pub async fn send_webhook(
+        &self,
+        msg: TestMessage,
+        secret: Option<&str>,
+    ) -> Result<RecordedReplies> {
+        self.server.drain_replies();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let bot = self.bot.clone().without_lifecycle_hooks();
+        let srv = tokio::spawn(async move {
+            bot.serve_webhook_listener(listener, async move {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+
+        let id = msg.id.unwrap_or_else(|| self.server.next_log_id());
+        let event = msg.into_raw_event(id);
+        self.server.seed_chat(event.clone());
+
+        let mut req = self
+            .bot
+            .api()
+            .http_client()
+            .post(format!("http://{addr}/webhook"))
+            .json(&event);
+        if let Some(sec) = secret {
+            req = req.header("X-Iris-Secret", sec);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+
+        let _ = stop_tx.send(());
+        srv.await
+            .map_err(|e| crate::Error::msg(format!("webhook task panicked: {e}")))??;
+
+        if !status.is_success() {
+            return Err(crate::Error::Api {
+                status: status.as_u16(),
+                message: body,
+            });
+        }
         Ok(RecordedReplies::new(self.server.drain_replies()))
     }
 
@@ -1039,18 +1388,25 @@ async fn handle_connection(
     let resp = route_http(&method, &path, &query_str, &body, &state);
     let reason = match resp.status {
         200 => "OK",
+        302 => "Found",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "OK",
     };
-    let head = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let mut head = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
         resp.status,
         resp.content_type,
         resp.body.len()
     );
+    for (k, v) in &resp.extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("Connection: close\r\n\r\n");
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(&resp.body).await?;
     stream.flush().await?;
@@ -1061,6 +1417,7 @@ struct MockHttpResponse {
     status: u16,
     content_type: String,
     body: Vec<u8>,
+    extra_headers: Vec<(String, String)>,
 }
 
 fn json_response(status: u16, value: Value) -> MockHttpResponse {
@@ -1068,6 +1425,7 @@ fn json_response(status: u16, value: Value) -> MockHttpResponse {
         status,
         content_type: "application/json".to_owned(),
         body: value.to_string().into_bytes(),
+        extra_headers: Vec::new(),
     }
 }
 
@@ -1076,6 +1434,21 @@ fn raw_response(status: u16, content_type: impl Into<String>, body: Vec<u8>) -> 
         status,
         content_type: content_type.into(),
         body,
+        extra_headers: Vec::new(),
+    }
+}
+
+fn raw_response_with_headers(
+    status: u16,
+    content_type: impl Into<String>,
+    body: Vec<u8>,
+    extra_headers: Vec<(String, String)>,
+) -> MockHttpResponse {
+    MockHttpResponse {
+        status,
+        content_type: content_type.into(),
+        body,
+        extra_headers,
     }
 }
 
@@ -1322,16 +1695,156 @@ fn route_http(
                 let mut results = Vec::new();
                 for q in queries {
                     let sql = q["query"].as_str().unwrap_or("");
+                    if let Some(tbl) = find_missing_table(&st, sql) {
+                        return json_response(
+                            500,
+                            json!({"error": format!("SQLITE_ERROR: no such table: {tbl}")}),
+                        );
+                    }
                     let bind = q["bind"].as_array().cloned().unwrap_or_default();
                     results.push(eval_mock_sql(&st, sql, &bind));
                 }
                 json_response(200, json!({"data": results}))
             } else {
                 let sql = json_body["query"].as_str().unwrap_or("");
+                if let Some(tbl) = find_missing_table(&st, sql) {
+                    return json_response(
+                        500,
+                        json!({"error": format!("SQLITE_ERROR: no such table: {tbl}")}),
+                    );
+                }
                 let bind = json_body["bind"].as_array().cloned().unwrap_or_default();
                 let rows = eval_mock_sql(&st, sql, &bind);
                 json_response(200, json!({"data": rows}))
             }
+        }
+
+        // ── Offline KakaoLink mock endpoints (used by `KakaoLinkEndpoints::mock_local`) ──
+        ("POST", "/v1/auth/tgt") => {
+            state.lock().unwrap().kakaolink_login_count += 1;
+            json_response(200, json!({"code": 0, "token": "mock-tgt-token"}))
+        }
+
+        ("GET", "/") => raw_response_with_headers(
+            200,
+            "text/html",
+            b"<html>ok</html>".to_vec(),
+            vec![(
+                "Set-Cookie".into(),
+                "_kawlt=mock_kakaolink_session; Path=/".into(),
+            )],
+        ),
+
+        ("POST", "/picker/link") => {
+            let mut st = state.lock().unwrap();
+            if let Some((status, ref msg)) = st.fail_kakaolink_picker_status {
+                return raw_response(status, "text/plain", msg.as_bytes().to_vec());
+            }
+            let form = parse_query_params(&String::from_utf8_lossy(body));
+            let app_key = form.get("app_key").cloned().unwrap_or_default();
+            let validation_action = form
+                .get("validation_action")
+                .cloned()
+                .unwrap_or_else(|| "custom".into());
+            let validation_params: Value = form
+                .get("validation_params")
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            let short_key = format!("mock_sk_{}", st.pending_kakaolink_pickers.len() + 1);
+            st.pending_kakaolink_pickers.insert(
+                short_key.clone(),
+                (app_key, validation_action, validation_params),
+            );
+
+            let chats: Vec<Value> = st
+                .rooms
+                .values()
+                .map(|r| {
+                    let wire_type = crate::models::RoomType::from_wire(&r.room_type).to_string();
+                    json!({
+                        "id": r.id,
+                        "chat_id": r.id,
+                        "title": r.name,
+                        "chat_room_type": wire_type,
+                    })
+                })
+                .collect();
+            let friends: Vec<Value> = st
+                .users
+                .values()
+                .map(|u| {
+                    json!({
+                        "id": u.id,
+                        "profile_nickname": u.name,
+                    })
+                })
+                .collect();
+            let server_data = json!({
+                "data": {
+                    "checksum": "mock-checksum",
+                    "csrfToken": "mock-csrf",
+                    "shortKey": short_key,
+                    "chats": chats,
+                    "friends": friends,
+                }
+            });
+            let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(server_data.to_string().as_bytes());
+            let html = format!(
+                r#"<!doctype html><html><script>window.serverData = "{encoded}";</script></html>"#
+            );
+            raw_response(200, "text/html", html.into_bytes())
+        }
+
+        ("POST", "/picker/send") => {
+            let form = parse_query_params(&String::from_utf8_lossy(body));
+            let app_key = form.get("app_key").cloned().unwrap_or_default();
+            let short_key = form.get("short_key").cloned().unwrap_or_default();
+            let receiver_b64 = form.get("receiver").cloned().unwrap_or_default();
+            let receiver_bytes = base64::engine::general_purpose::URL_SAFE
+                .decode(receiver_b64.as_bytes())
+                .or_else(|_| {
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(receiver_b64.trim_end_matches('=').as_bytes())
+                })
+                .unwrap_or_default();
+            let receiver: Value = serde_json::from_slice(&receiver_bytes).unwrap_or(Value::Null);
+            let receiver_id = receiver
+                .get("id")
+                .or_else(|| receiver.get("chat_id"))
+                .and_then(json_as_i64);
+            let receiver_title = receiver
+                .get("title")
+                .and_then(Value::as_str)
+                .or_else(|| receiver.get("profile_nickname").and_then(Value::as_str))
+                .map(ToOwned::to_owned);
+
+            let mut st = state.lock().unwrap();
+            let (saved_app_key, validation_action, vparams) = st
+                .pending_kakaolink_pickers
+                .remove(&short_key)
+                .unwrap_or((app_key.clone(), "custom".into(), Value::Null));
+            let template_id = vparams.get("template_id").and_then(json_as_i64);
+            let template_args = vparams
+                .get("template_args")
+                .or_else(|| vparams.get("template_object"))
+                .cloned()
+                .unwrap_or(Value::Null);
+
+            st.kakaolinks.push(RecordedKakaoLink {
+                app_key: if app_key.is_empty() {
+                    saved_app_key
+                } else {
+                    app_key
+                },
+                validation_action,
+                template_id,
+                template_args,
+                receiver,
+                receiver_id,
+                receiver_title,
+            });
+            json_response(200, json!({"ok": true}))
         }
 
         ("GET", p) if p.starts_with("/blob/") => {
@@ -1782,6 +2295,14 @@ fn route_http(
     }
 }
 
+fn find_missing_table<'a>(st: &'a MockState, sql: &str) -> Option<&'a str> {
+    let lower = sql.to_ascii_lowercase();
+    st.missing_table_errors
+        .iter()
+        .find(|tbl| lower.contains(&tbl.to_ascii_lowercase()))
+        .map(String::as_str)
+}
+
 fn eval_mock_sql(st: &MockState, sql: &str, bind: &[Value]) -> Vec<QueryRow> {
     if let Some((_, rows)) = st
         .custom_query_rows
@@ -1863,6 +2384,129 @@ fn eval_mock_sql(st: &MockState, sql: &str, bind: &[Value]) -> Vec<QueryRow> {
             return vec![raw_event_to_query_row(ev)];
         }
         return Vec::new();
+    }
+
+    // `KakaoDb::room_message_stats` (`GROUP BY user_id`).
+    if (lower.contains("from db1.chat_logs") || lower.contains("from chat_logs"))
+        && lower.contains("group by user_id")
+        && let Some(room_id) = first_id
+    {
+        let since = second_id.unwrap_or(0);
+        let limit = bind.get(2).and_then(json_as_i64).unwrap_or(50).max(0) as usize;
+        let mut counts: HashMap<i64, (i64, i64)> = HashMap::new();
+        for ev in &st.chat_logs {
+            if event_chat_id(ev) != room_id || event_created_at(ev) < since {
+                continue;
+            }
+            let origin = event_origin(ev);
+            if !matches!(origin.as_str(), "MSG" | "WRITE" | "POST") {
+                continue;
+            }
+            let uid = event_user_id(ev);
+            let ts = event_created_at(ev);
+            let entry = counts.entry(uid).or_insert((0, 0));
+            entry.0 += 1;
+            if ts > entry.1 {
+                entry.1 = ts;
+            }
+        }
+        let mut sorted: Vec<(i64, i64, i64)> = counts
+            .into_iter()
+            .map(|(uid, (cnt, last))| (uid, cnt, last))
+            .collect();
+        sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+        return sorted
+            .into_iter()
+            .take(limit)
+            .map(|(uid, cnt, last)| {
+                let mut row = QueryRow::new();
+                row.insert("user_id".into(), Some(uid.to_string()));
+                row.insert("msg_count".into(), Some(cnt.to_string()));
+                row.insert("last_at".into(), Some(last.to_string()));
+                row
+            })
+            .collect();
+    }
+
+    // `KakaoDb::{recent_logs, logs_by_user, logs_since, thread_logs}` against `db1.chat_logs`.
+    if (lower.contains("from db1.chat_logs") || lower.contains("from chat_logs"))
+        && lower.contains("where chat_id = ?")
+        && let Some(room_id) = first_id
+    {
+        let user_filter = if lower.contains("user_id = ?") {
+            second_id
+        } else {
+            None
+        };
+        let thread_filter = if lower.contains("thread_id = ?") {
+            second_id
+        } else {
+            None
+        };
+        let since_filter = if lower.contains("created_at >= ?") {
+            second_id
+        } else {
+            None
+        };
+        let limit = bind.last().and_then(json_as_i64).unwrap_or(50).max(0) as usize;
+
+        let mut rows: Vec<&RawIrisEvent> = st
+            .chat_logs
+            .iter()
+            .filter(|ev| {
+                event_chat_id(ev) == room_id
+                    && user_filter.is_none_or(|uid| event_user_id(ev) == uid)
+                    && thread_filter.is_none_or(|tid| {
+                        ev.raw.get("thread_id").and_then(json_as_i64) == Some(tid)
+                    })
+                    && since_filter.is_none_or(|s| event_created_at(ev) >= s)
+            })
+            .collect();
+        if lower.contains("order by _id desc") {
+            rows.sort_by_key(|ev| std::cmp::Reverse(event_id(ev)));
+        } else {
+            rows.sort_by_key(|ev| event_id(ev));
+        }
+        return rows
+            .into_iter()
+            .take(limit)
+            .map(raw_event_to_query_row)
+            .collect();
+    }
+
+    // `KakaoDb::room_info` full row query against `db1.chat_rooms`.
+    if (lower.contains("from chat_rooms") || lower.contains("from db1.chat_rooms"))
+        && lower.contains("active_member_ids")
+        && let Some(room) = first_id.and_then(|id| st.rooms.get(&id))
+    {
+        let mut row = QueryRow::new();
+        row.insert("id".into(), Some(room.id.to_string()));
+        row.insert("type".into(), Some(room.room_type.clone()));
+        row.insert(
+            "active_member_ids".into(),
+            Some(serde_json::to_string(&room.members).unwrap_or_else(|_| "[]".into())),
+        );
+        row.insert(
+            "active_members_count".into(),
+            Some(room.members.len().to_string()),
+        );
+        let last_log = st
+            .chat_logs
+            .iter()
+            .filter(|ev| event_chat_id(ev) == room.id)
+            .map(event_id)
+            .max();
+        row.insert("last_log_id".into(), last_log.map(|id| id.to_string()));
+        row.insert("last_updated_at".into(), Some("1700000000".into()));
+        row.insert("unread_count".into(), Some("0".into()));
+        row.insert("link_id".into(), Some("-1".into()));
+        row.insert("meta".into(), Some("{}".into()));
+        row.insert(
+            "private_meta".into(),
+            Some(json!({ "name": room.name }).to_string()),
+        );
+        row.insert("watermarks".into(), Some("{}".into()));
+        return vec![row];
     }
 
     // 1-bind `db2.open_profile` queries joined against `db1.chat_rooms` (`WHERE T1.id = ?`),

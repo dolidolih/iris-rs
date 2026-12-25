@@ -391,6 +391,23 @@ pub struct SearchHit {
     pub sender_name: Option<String>,
 }
 
+impl SearchHit {
+    /// Parse `chat_id` as `i64`.
+    pub fn chat_id_i64(&self) -> Option<i64> {
+        self.chat_id.as_deref()?.parse().ok()
+    }
+
+    /// Parse `user_id` as `i64`.
+    pub fn user_id_i64(&self) -> Option<i64> {
+        self.user_id.as_deref()?.parse().ok()
+    }
+
+    /// Parse `created_at` epoch timestamp as `i64`.
+    pub fn created_at_i64(&self) -> Option<i64> {
+        self.created_at.as_deref()?.parse().ok()
+    }
+}
+
 /// Response from `POST /search`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResponse {

@@ -15,8 +15,10 @@
 //! });
 //! ```
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::error::Result;
 use crate::guard::BoxFuture;
@@ -141,6 +143,55 @@ impl Middleware {
                 return Ok(());
             }
             next.run(ctx).await
+        })
+    }
+
+    /// Built-in middleware that deduplicates incoming events by `(room.id, message.id)` within
+    /// `window` (useful to prevent duplicate handling across WebSocket reconnects or webhook retries).
+    ///
+    /// Events with `message.id == 0` are not deduplicated.
+    pub fn dedup(window: Duration) -> Self {
+        struct DedupState {
+            seen: HashMap<(i64, i64), Instant>,
+            last_prune: Instant,
+        }
+        let state = Arc::new(Mutex::new(DedupState {
+            seen: HashMap::new(),
+            last_prune: Instant::now(),
+        }));
+        Self::new("dedup", move |ctx, next| {
+            let state = state.clone();
+            async move {
+                let msg_id = ctx.message.id;
+                if msg_id != 0 && !window.is_zero() {
+                    let key = (ctx.room.id, msg_id);
+                    let now = Instant::now();
+                    let is_dup = {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(&seen_at) = st.seen.get(&key)
+                            && now.duration_since(seen_at) < window
+                        {
+                            true
+                        } else {
+                            let prune_interval =
+                                window.clamp(Duration::from_secs(1), Duration::from_secs(30));
+                            if st.seen.len() >= 256
+                                && now.duration_since(st.last_prune) >= prune_interval
+                            {
+                                st.seen.retain(|_, ts| now.duration_since(*ts) < window);
+                                st.last_prune = now;
+                            }
+                            st.seen.insert(key, now);
+                            false
+                        }
+                    };
+                    if is_dup {
+                        tracing::debug!(room_id = ctx.room.id, msg_id, "skipping duplicate event");
+                        return Ok(());
+                    }
+                }
+                next.run(ctx).await
+            }
         })
     }
 }

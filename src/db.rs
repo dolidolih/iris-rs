@@ -708,7 +708,7 @@ impl KakaoDb {
                 "SELECT user_id, COUNT(*) AS msg_count, MAX(created_at) AS last_at \
                  FROM db1.chat_logs \
                  WHERE chat_id = ? AND deleted_at = 0 AND created_at >= ? \
-                   AND json_extract(v, '$.origin') IN ('MSG', 'WRITE', 'POST') \
+                   AND CASE WHEN json_valid(v) THEN json_extract(v, '$.origin') ELSE NULL END IN ('MSG', 'WRITE', 'POST') \
                  GROUP BY user_id \
                  ORDER BY msg_count DESC LIMIT ?",
                 vec![json!(room_id), json!(since_epoch_sec), json!(limit)],

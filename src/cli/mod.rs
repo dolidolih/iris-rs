@@ -449,7 +449,7 @@ pub enum KakaoLinkCmd {
         /// Where to search for the receiver (`all`, `friends`, `chatrooms`).
         #[arg(long, value_enum, default_value_t = KakaoLinkFromArg::All)]
         from: KakaoLinkFromArg,
-        /// Filter target chat room type (`all`, `open-multi`, `multi`, `direct`).
+        /// Filter target chat room type (`all`, `open-multi`, `open-direct`, `multi`, `direct`, `memo`).
         #[arg(long, value_enum, default_value_t = KakaoLinkRoomTypeArg::All)]
         room_type: KakaoLinkRoomTypeArg,
         /// Override app_key stored in iris.db.
@@ -604,7 +604,7 @@ pub enum ServiceCmd {
         endpoint: Option<String>,
         #[arg(long)]
         name: Option<String>,
-        /// Linux user account to run the service under (defaults to $USER or root).
+        /// Linux user account to run the service under (defaults to $USER or root; ignored with --user-service).
         #[arg(long)]
         user: Option<String>,
         #[arg(long)]
@@ -615,37 +615,59 @@ pub enum ServiceCmd {
         working_dir: Option<PathBuf>,
         #[arg(long)]
         enable: bool,
-        /// Print generated unit file to stdout without touching /etc/systemd/system.
+        /// Install as a per-user systemd unit (`~/.config/systemd/user`, `systemctl --user`, no sudo).
+        #[arg(long)]
+        user_service: bool,
+        /// Omit passing endpoint as a positional ExecStart arg (rely solely on Environment=IRIS_URL=...).
+        #[arg(long)]
+        no_endpoint_arg: bool,
+        /// Print generated unit file to stdout without touching systemd directories.
         #[arg(long)]
         dry_run: bool,
     },
     Start {
         name: Option<String>,
+        /// Target a per-user systemd service (`systemctl --user`).
+        #[arg(long)]
+        user_service: bool,
     },
     Stop {
         name: Option<String>,
+        /// Target a per-user systemd service (`systemctl --user`).
+        #[arg(long)]
+        user_service: bool,
     },
     Restart {
         name: Option<String>,
+        /// Target a per-user systemd service (`systemctl --user`).
+        #[arg(long)]
+        user_service: bool,
     },
     Status {
         name: Option<String>,
+        /// Target a per-user systemd service (`systemctl --user`).
+        #[arg(long)]
+        user_service: bool,
     },
 }
 
 /// Entry point invoked by `src/bin/iris-rs.rs` (and callable directly in integration tests).
 pub async fn run_cli(cli: Cli) -> Result<()> {
     let fmt = cli.effective_format();
+    let quiet = cli.quiet;
     let url = cli.resolve_url();
     let db_path = cli.resolve_db_path();
 
     match cli.command {
         Commands::Llms => {
-            print!("{}", crate::LLMS_TXT);
+            match fmt {
+                OutputFormat::Text => print!("{}", crate::LLMS_TXT),
+                _ => print_json(&json!({ "content": crate::LLMS_TXT }), fmt),
+            }
             Ok(())
         }
 
-        Commands::Schema(args) => handle_schema(&url, args, fmt).await,
+        Commands::Schema(args) => handle_schema(&url, args, fmt, quiet).await,
 
         Commands::Init(args) => {
             let target_dir = match args.dir {
@@ -697,29 +719,31 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     );
                 }
                 OutputFormat::Text => {
-                    println!(
-                        "Initialized iris-rs project in {}",
-                        summary.target_dir.display()
-                    );
-                    for p in &summary.created {
-                        println!("  + {}", p.display());
-                    }
-                    for p in &summary.skipped {
+                    if !quiet {
                         println!(
-                            "  = {} (kept existing; pass --force to overwrite)",
-                            p.display()
+                            "Initialized iris-rs project in {}",
+                            summary.target_dir.display()
                         );
+                        for p in &summary.created {
+                            println!("  + {}", p.display());
+                        }
+                        for p in &summary.skipped {
+                            println!(
+                                "  = {} (kept existing; pass --force to overwrite)",
+                                p.display()
+                            );
+                        }
+                        println!("\nNext steps:");
+                        println!("  cargo test   # verify offline with TestApp");
+                        println!("  cargo run    # connect to Iris");
                     }
-                    println!("\nNext steps:");
-                    println!("  cargo test   # verify offline with TestApp");
-                    println!("  cargo run    # connect to Iris");
                 }
             }
             Ok(())
         }
 
-        Commands::Send(args) => handle_send(&url, args, fmt).await,
-        Commands::Listen(args) => handle_listen(&url, args, fmt, cli.quiet).await,
+        Commands::Send(args) => handle_send(&url, args, fmt, quiet).await,
+        Commands::Listen(args) => handle_listen(&url, args, fmt, quiet).await,
         Commands::Rooms(args) => handle_rooms(&url, args, fmt).await,
 
         Commands::User { user_id } => {
@@ -804,10 +828,12 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 kv.set_kakaolink_config(&app_key, &origin)?;
                 match fmt {
                     OutputFormat::Text => {
-                        println!(
-                            "Saved KakaoLink config to {}: app_key={app_key}, origin={origin}",
-                            db_path.display()
-                        );
+                        if !quiet {
+                            println!(
+                                "Saved KakaoLink config to {}: app_key={app_key}, origin={origin}",
+                                db_path.display()
+                            );
+                        }
                     }
                     _ => print_json(
                         &json!({ "ok": true, "app_key": app_key, "origin": origin }),
@@ -848,7 +874,9 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 link.send(req).await?;
                 match fmt {
                     OutputFormat::Text => {
-                        println!("Sent KakaoLink template {template_id} to '{receiver}'.")
+                        if !quiet {
+                            println!("Sent KakaoLink template {template_id} to '{receiver}'.");
+                        }
                     }
                     _ => print_json(
                         &json!({ "ok": true, "receiver": receiver, "template_id": template_id }),
@@ -948,12 +976,14 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     };
                     match fmt {
                         OutputFormat::Text => {
-                            println!(
-                                "Updated {}: {} ({})",
-                                key.as_str(),
-                                resp.success,
-                                resp.message.as_deref().unwrap_or("")
-                            );
+                            if !quiet {
+                                println!(
+                                    "Updated {}: {} ({})",
+                                    key.as_str(),
+                                    resp.success,
+                                    resp.message.as_deref().unwrap_or("")
+                                );
+                            }
                         }
                         _ => print_json(&json!(resp), fmt),
                     }
@@ -970,11 +1000,15 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             };
             let resp = api.process_command(cmd).await?;
             match fmt {
-                OutputFormat::Text => println!(
-                    "Daemon {cmd}: {} ({})",
-                    resp.success,
-                    resp.message.as_deref().unwrap_or("")
-                ),
+                OutputFormat::Text => {
+                    if !quiet {
+                        println!(
+                            "Daemon {cmd}: {} ({})",
+                            resp.success,
+                            resp.message.as_deref().unwrap_or("")
+                        );
+                    }
+                }
                 _ => print_json(&json!(resp), fmt),
             }
             Ok(())
@@ -996,19 +1030,21 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             let res = api.purge_chat_logs(days).await?;
             match fmt {
                 OutputFormat::Text => {
-                    println!(
-                        "Deleted {} chat_logs older than {} days.",
-                        res.deleted, res.cutoff_days
-                    );
+                    if !quiet {
+                        println!(
+                            "Deleted {} chat_logs older than {} days.",
+                            res.deleted, res.cutoff_days
+                        );
+                    }
                 }
                 _ => print_json(&json!(res), fmt),
             }
             Ok(())
         }
 
-        Commands::Admin { action } => handle_admin(&db_path, action, fmt),
-        Commands::Ban { action } => handle_ban(&db_path, action, fmt),
-        Commands::Kv { action } => handle_kv(&db_path, action, fmt),
+        Commands::Admin { action } => handle_admin(&db_path, action, fmt, quiet),
+        Commands::Ban { action } => handle_ban(&db_path, action, fmt, quiet),
+        Commands::Kv { action } => handle_kv(&db_path, action, fmt, quiet),
 
         Commands::Service { action } => match action {
             ServiceCmd::Create {
@@ -1019,9 +1055,12 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 env_file,
                 working_dir,
                 enable,
+                user_service,
+                no_endpoint_arg,
                 dry_run,
             } => service::handle_create(service::ServiceCreateOptions {
                 endpoint,
+                default_endpoint: Some(url),
                 name,
                 user,
                 binary,
@@ -1029,19 +1068,33 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 working_dir,
                 enable,
                 dry_run,
+                user_service,
+                no_endpoint_arg,
+                quiet,
                 format: fmt,
             }),
-            ServiceCmd::Start { name } => service::handle_action("start", name),
-            ServiceCmd::Stop { name } => service::handle_action("stop", name),
-            ServiceCmd::Restart { name } => service::handle_action("restart", name),
-            ServiceCmd::Status { name } => service::handle_action("status", name),
+            ServiceCmd::Start { name, user_service } => {
+                service::handle_action("start", name, user_service, fmt, quiet)
+            }
+            ServiceCmd::Stop { name, user_service } => {
+                service::handle_action("stop", name, user_service, fmt, quiet)
+            }
+            ServiceCmd::Restart { name, user_service } => {
+                service::handle_action("restart", name, user_service, fmt, quiet)
+            }
+            ServiceCmd::Status { name, user_service } => {
+                service::handle_action("status", name, user_service, fmt, quiet)
+            }
         },
     }
 }
 
-async fn handle_schema(url: &str, args: SchemaArgs, fmt: OutputFormat) -> Result<()> {
+async fn handle_schema(url: &str, args: SchemaArgs, fmt: OutputFormat, quiet: bool) -> Result<()> {
     if !args.live && args.table.is_none() {
-        print!("{}", crate::KAKAO_DB_SCHEMA_MD);
+        match fmt {
+            OutputFormat::Text => print!("{}", crate::KAKAO_DB_SCHEMA_MD),
+            _ => print_json(&json!({ "content": crate::KAKAO_DB_SCHEMA_MD }), fmt),
+        }
         return Ok(());
     }
 
@@ -1098,10 +1151,15 @@ async fn handle_schema(url: &str, args: SchemaArgs, fmt: OutputFormat) -> Result
                 schema_tables.insert(attached.name.clone(), json!(tables));
             }
             Err(err) => {
-                eprintln!(
-                    "warning: failed to list tables for schema '{}': {err}",
-                    attached.name
-                );
+                if !quiet {
+                    emit_cli_warning(
+                        fmt,
+                        &format!(
+                            "failed to list tables for schema '{}': {err}",
+                            attached.name
+                        ),
+                    );
+                }
                 schema_errors.insert(attached.name.clone(), json!(err.to_string()));
                 schema_tables.insert(attached.name.clone(), json!([]));
             }
@@ -1142,13 +1200,13 @@ async fn handle_schema(url: &str, args: SchemaArgs, fmt: OutputFormat) -> Result
     Ok(())
 }
 
-async fn handle_send(url: &str, args: SendArgs, fmt: OutputFormat) -> Result<()> {
+async fn handle_send(url: &str, args: SendArgs, fmt: OutputFormat, quiet: bool) -> Result<()> {
     let api = IrisApi::from_url(url)?;
 
     let (room_id, msg_tokens) = if let Some(id) = args.room_id {
         (id, args.args)
     } else if let Some(ref name_query) = args.room_name {
-        let rooms = api.list_rooms(Some(100)).await?;
+        let rooms = api.list_rooms(Some(500)).await?;
         let exact: Vec<_> = rooms
             .iter()
             .filter(|r| r.name.as_deref() == Some(name_query.as_str()))
@@ -1255,7 +1313,11 @@ async fn handle_send(url: &str, args: SendArgs, fmt: OutputFormat) -> Result<()>
     }
 
     match fmt {
-        OutputFormat::Text => println!("Sent {} payload(s) to room {room_id}.", results.len()),
+        OutputFormat::Text => {
+            if !quiet {
+                println!("Sent {} payload(s) to room {room_id}.", results.len());
+            }
+        }
         _ => print_json(&json!({ "room_id": room_id, "sent": results }), fmt),
     }
     Ok(())
@@ -1311,7 +1373,7 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
                     return Err(Error::WebSocket(err_msg));
                 }
                 if !quiet {
-                    eprintln!("{err_msg} (retrying in 3s)");
+                    emit_cli_warning(fmt, &format!("{err_msg} (retrying in 3s)"));
                 }
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => break 'outer,
@@ -1341,7 +1403,7 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
                         Some(Ok(WsMessage::Ping(payload))) => {
                             if let Err(err) = write.send(WsMessage::Pong(payload)).await {
                                 if !quiet {
-                                    eprintln!("WebSocket pong failed: {err}");
+                                    emit_cli_warning(fmt, &format!("WebSocket pong failed: {err}"));
                                 }
                                 break;
                             }
@@ -1353,7 +1415,7 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
                         Some(Ok(WsMessage::Close(_))) | None => break,
                         Some(Err(err)) => {
                             if !quiet {
-                                eprintln!("WebSocket receive error: {err}");
+                                emit_cli_warning(fmt, &format!("WebSocket receive error: {err}"));
                             }
                             break;
                         }
@@ -1472,12 +1534,17 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
                             match status {
                                 Ok(exit) if !exit.success() => {
                                     if !quiet {
-                                        eprintln!("--exec exited with {exit}");
+                                        emit_cli_warning(
+                                            fmt,
+                                            &format!("--exec exited with {exit}"),
+                                        );
                                     }
                                 }
                                 Ok(_) => {}
                                 Err(err) => {
-                                    eprintln!("--exec failed: {err}");
+                                    if !quiet {
+                                        emit_cli_warning(fmt, &format!("--exec failed: {err}"));
+                                    }
                                 }
                             }
                         });
@@ -1497,7 +1564,10 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
                     return Err(Error::WebSocket(err.to_string()));
                 }
                 if !quiet {
-                    eprintln!("WebSocket connect error: {err} (retrying in 3s)");
+                    emit_cli_warning(
+                        fmt,
+                        &format!("WebSocket connect error: {err} (retrying in 3s)"),
+                    );
                 }
             }
         }
@@ -1518,13 +1588,19 @@ async fn handle_listen(url: &str, args: ListenArgs, fmt: OutputFormat, quiet: bo
             _ = drain => {}
             _ = tokio::time::sleep(Duration::from_secs(10)) => {
                 if !quiet {
-                    eprintln!("Timed out waiting 10s for --exec hooks to finish; aborting remaining tasks.");
+                    emit_cli_warning(
+                        fmt,
+                        "Timed out waiting 10s for --exec hooks to finish; aborting remaining tasks.",
+                    );
                 }
                 exec_tasks.abort_all();
             }
             _ = tokio::signal::ctrl_c() => {
                 if !quiet {
-                    eprintln!("Interrupted while draining --exec hooks; aborting remaining tasks.");
+                    emit_cli_warning(
+                        fmt,
+                        "Interrupted while draining --exec hooks; aborting remaining tasks.",
+                    );
                 }
                 exec_tasks.abort_all();
             }
@@ -1919,17 +1995,19 @@ async fn handle_doctor(url: &str, fmt: OutputFormat) -> Result<()> {
     Ok(())
 }
 
-fn handle_admin(db_path: &Path, action: AdminCmd, fmt: OutputFormat) -> Result<()> {
+fn handle_admin(db_path: &Path, action: AdminCmd, fmt: OutputFormat, quiet: bool) -> Result<()> {
     let kv = KvStore::open(db_path)?;
     match action {
         AdminCmd::Add { user_id } => {
             let added = kv.add_admin(user_id)?;
             match fmt {
                 OutputFormat::Text => {
-                    if added {
-                        println!("Added admin {user_id}.");
-                    } else {
-                        println!("User {user_id} is already an admin.");
+                    if !quiet {
+                        if added {
+                            println!("Added admin {user_id}.");
+                        } else {
+                            println!("User {user_id} is already an admin.");
+                        }
                     }
                 }
                 _ => print_json(&json!({ "added": added, "user_id": user_id }), fmt),
@@ -1939,10 +2017,12 @@ fn handle_admin(db_path: &Path, action: AdminCmd, fmt: OutputFormat) -> Result<(
             let removed = kv.remove_admin(user_id)?;
             match fmt {
                 OutputFormat::Text => {
-                    if removed {
-                        println!("Removed admin {user_id}.");
-                    } else {
-                        println!("User {user_id} was not in admin list.");
+                    if !quiet {
+                        if removed {
+                            println!("Removed admin {user_id}.");
+                        } else {
+                            println!("User {user_id} was not in admin list.");
+                        }
                     }
                 }
                 _ => print_json(&json!({ "removed": removed, "user_id": user_id }), fmt),
@@ -1953,7 +2033,9 @@ fn handle_admin(db_path: &Path, action: AdminCmd, fmt: OutputFormat) -> Result<(
             match fmt {
                 OutputFormat::Text => {
                     if admins.is_empty() {
-                        println!("Admin list is empty.");
+                        if !quiet {
+                            println!("Admin list is empty.");
+                        }
                     } else {
                         for id in &admins {
                             println!("- {id}");
@@ -1972,17 +2054,19 @@ fn handle_admin(db_path: &Path, action: AdminCmd, fmt: OutputFormat) -> Result<(
     Ok(())
 }
 
-fn handle_ban(db_path: &Path, action: BanCmd, fmt: OutputFormat) -> Result<()> {
+fn handle_ban(db_path: &Path, action: BanCmd, fmt: OutputFormat, quiet: bool) -> Result<()> {
     let kv = KvStore::open(db_path)?;
     match action {
         BanCmd::Add { user_id } => {
             let added = kv.add_ban(user_id)?;
             match fmt {
                 OutputFormat::Text => {
-                    if added {
-                        println!("Banned user {user_id}.");
-                    } else {
-                        println!("User {user_id} is already banned.");
+                    if !quiet {
+                        if added {
+                            println!("Banned user {user_id}.");
+                        } else {
+                            println!("User {user_id} is already banned.");
+                        }
                     }
                 }
                 _ => print_json(&json!({ "added": added, "user_id": user_id }), fmt),
@@ -1992,10 +2076,12 @@ fn handle_ban(db_path: &Path, action: BanCmd, fmt: OutputFormat) -> Result<()> {
             let removed = kv.remove_ban(user_id)?;
             match fmt {
                 OutputFormat::Text => {
-                    if removed {
-                        println!("Unbanned user {user_id}.");
-                    } else {
-                        println!("User {user_id} was not banned.");
+                    if !quiet {
+                        if removed {
+                            println!("Unbanned user {user_id}.");
+                        } else {
+                            println!("User {user_id} was not banned.");
+                        }
                     }
                 }
                 _ => print_json(&json!({ "removed": removed, "user_id": user_id }), fmt),
@@ -2020,7 +2106,9 @@ fn handle_ban(db_path: &Path, action: BanCmd, fmt: OutputFormat) -> Result<()> {
                 match fmt {
                     OutputFormat::Text => {
                         if bans.is_empty() {
-                            println!("Ban list is empty.");
+                            if !quiet {
+                                println!("Ban list is empty.");
+                            }
                         } else {
                             for id in &bans {
                                 println!("- {id}");
@@ -2040,7 +2128,7 @@ fn handle_ban(db_path: &Path, action: BanCmd, fmt: OutputFormat) -> Result<()> {
     Ok(())
 }
 
-fn handle_kv(db_path: &Path, action: KvCmd, fmt: OutputFormat) -> Result<()> {
+fn handle_kv(db_path: &Path, action: KvCmd, fmt: OutputFormat, quiet: bool) -> Result<()> {
     let kv = KvStore::open(db_path)?;
     match action {
         KvCmd::Get { key } => {
@@ -2061,7 +2149,11 @@ fn handle_kv(db_path: &Path, action: KvCmd, fmt: OutputFormat) -> Result<()> {
             };
             kv.put(&key, &parsed)?;
             match fmt {
-                OutputFormat::Text => println!("Stored '{key}'."),
+                OutputFormat::Text => {
+                    if !quiet {
+                        println!("Stored '{key}'.");
+                    }
+                }
                 _ => print_json(&json!({ "ok": true, "key": key, "value": parsed }), fmt),
             }
         }
@@ -2069,14 +2161,16 @@ fn handle_kv(db_path: &Path, action: KvCmd, fmt: OutputFormat) -> Result<()> {
             let deleted = kv.delete(&key)?;
             match fmt {
                 OutputFormat::Text => {
-                    println!(
-                        "{}",
-                        if deleted {
-                            format!("Deleted '{key}'.")
-                        } else {
-                            format!("Key '{key}' not found.")
-                        }
-                    );
+                    if !quiet {
+                        println!(
+                            "{}",
+                            if deleted {
+                                format!("Deleted '{key}'.")
+                            } else {
+                                format!("Key '{key}' not found.")
+                            }
+                        );
+                    }
                 }
                 _ => print_json(&json!({ "deleted": deleted, "key": key }), fmt),
             }
@@ -2144,72 +2238,14 @@ pub(crate) fn print_json(val: &Value, fmt: OutputFormat) {
     }
 }
 
-pub(crate) fn read_dotenv_key(key: &str) -> Option<String> {
-    let content = std::fs::read_to_string(".env").ok()?;
-    parse_dotenv_key(&content, key)
+fn emit_cli_warning(fmt: OutputFormat, msg: &str) {
+    match fmt {
+        OutputFormat::Text => eprintln!("warning: {msg}"),
+        _ => eprintln!("{}", json!({ "warning": msg })),
+    }
 }
 
-fn parse_dotenv_key(content: &str, key: &str) -> Option<String> {
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let trimmed = trimmed
-            .strip_prefix("export")
-            .filter(|rest| rest.starts_with(char::is_whitespace))
-            .map(str::trim_start)
-            .unwrap_or(trimmed);
-        let Some((k, raw_val)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if k.trim() != key {
-            continue;
-        }
-        let val = parse_dotenv_value(raw_val.trim());
-        if !val.is_empty() {
-            return Some(val);
-        }
-    }
-    None
-}
-
-fn parse_dotenv_value(val: &str) -> String {
-    if let Some(rest) = val.strip_prefix('"') {
-        let mut out = String::new();
-        let mut chars = rest.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => break,
-                '\\' => match chars.next() {
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('t') => out.push('\t'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => out.push('\\'),
-                },
-                other => out.push(other),
-            }
-        }
-        return out;
-    }
-    if let Some(rest) = val.strip_prefix('\'') {
-        return rest.split('\'').next().unwrap_or("").to_owned();
-    }
-    let bytes = val.as_bytes();
-    let end = bytes
-        .iter()
-        .enumerate()
-        .find(|&(i, &b)| b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
-        .map(|(i, _)| i)
-        .unwrap_or(val.len());
-    val[..end].trim().to_owned()
-}
+pub(crate) use crate::endpoint::read_dotenv_key;
 
 #[cfg(test)]
 mod tests {
@@ -2217,6 +2253,8 @@ mod tests {
 
     #[test]
     fn parse_dotenv_handles_export_quotes_and_inline_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_path = dir.path().join(".env");
         let content = r#"
 # comment line
 IRIS_URL=127.0.0.1:3000 # trailing comment
@@ -2226,27 +2264,31 @@ ESCAPED="hello \"world\""
 HASH_KEEP=foo#bar
 EMPTY_COMMENT=# only comment
 "#;
+        std::fs::write(&env_path, content).unwrap();
         assert_eq!(
-            parse_dotenv_key(content, "IRIS_URL").as_deref(),
+            crate::endpoint::read_dotenv_key_from(&env_path, "IRIS_URL").as_deref(),
             Some("127.0.0.1:3000")
         );
         assert_eq!(
-            parse_dotenv_key(content, "IRIS_DB").as_deref(),
+            crate::endpoint::read_dotenv_key_from(&env_path, "IRIS_DB").as_deref(),
             Some("data/my db.sqlite")
         );
         assert_eq!(
-            parse_dotenv_key(content, "IRIS_SERVICE_NAME").as_deref(),
+            crate::endpoint::read_dotenv_key_from(&env_path, "IRIS_SERVICE_NAME").as_deref(),
             Some("my-bot")
         );
         assert_eq!(
-            parse_dotenv_key(content, "ESCAPED").as_deref(),
+            crate::endpoint::read_dotenv_key_from(&env_path, "ESCAPED").as_deref(),
             Some("hello \"world\"")
         );
         assert_eq!(
-            parse_dotenv_key(content, "HASH_KEEP").as_deref(),
+            crate::endpoint::read_dotenv_key_from(&env_path, "HASH_KEEP").as_deref(),
             Some("foo#bar")
         );
-        assert_eq!(parse_dotenv_key(content, "EMPTY_COMMENT"), None);
+        assert_eq!(
+            crate::endpoint::read_dotenv_key_from(&env_path, "EMPTY_COMMENT"),
+            None
+        );
     }
 
     #[test]

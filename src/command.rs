@@ -251,16 +251,47 @@ impl Command {
             if sub.hidden {
                 continue;
             }
-            let head = sub.usage.as_deref().unwrap_or(&sub.name);
+            let formatted_head = if let Some(ref usage) = sub.usage {
+                let u = usage.trim();
+                if u.starts_with(invoked_as)
+                    || (u.starts_with(&self.name)
+                        && u.as_bytes()
+                            .get(self.name.len())
+                            .is_some_and(|b| b.is_ascii_whitespace()))
+                {
+                    u.to_owned()
+                } else {
+                    format!("{invoked_as} {u}")
+                }
+            } else if !sub.subcommands.is_empty() {
+                let nested: Vec<&str> = sub
+                    .subcommands
+                    .iter()
+                    .filter(|c| !c.hidden)
+                    .map(|c| c.name.as_str())
+                    .collect();
+                if nested.is_empty() {
+                    format!("{invoked_as} {}", sub.name)
+                } else {
+                    format!("{invoked_as} {} <{}>", sub.name, nested.join("|"))
+                }
+            } else {
+                format!("{invoked_as} {}", sub.name)
+            };
             match &sub.description {
-                Some(desc) => lines.push(format!("• {invoked_as} {head} - {desc}")),
-                None => lines.push(format!("• {invoked_as} {head}")),
+                Some(desc) => lines.push(format!("• {formatted_head} - {desc}")),
+                None => lines.push(format!("• {formatted_head}")),
             }
         }
         lines.join("\n")
     }
 
-    pub(crate) fn to_info(&self, group: Option<&str>, prefixes: &[String]) -> CommandInfo {
+    pub(crate) fn to_info(
+        &self,
+        group: Option<&str>,
+        group_description: Option<&str>,
+        prefixes: &[String],
+    ) -> CommandInfo {
         let default_prefix = prefixes.iter().find(|p| !p.is_empty()).map(String::as_str);
         let format_name = |raw: &str| {
             let already_prefixed = prefixes
@@ -299,6 +330,7 @@ impl Command {
             description: self.description.clone(),
             usage,
             group: group.map(ToOwned::to_owned),
+            group_description: group_description.map(ToOwned::to_owned),
             subcommands: self
                 .subcommands
                 .iter()
@@ -325,10 +357,16 @@ impl MessageMatcher {
         }
     }
 
-    pub fn matches(&self, text: &str) -> bool {
+    /// Match `text` and return captured groups (`vec![]` for prefix matches; `[0]` = full match
+    /// and `[1..]` = capture groups for regex matches).
+    pub fn captures(&self, text: &str) -> Option<Vec<String>> {
         match self {
-            Self::Prefix(p) => text.starts_with(p),
-            Self::Regex(r) => r.is_match(text),
+            Self::Prefix(p) => text.starts_with(p).then(Vec::new),
+            Self::Regex(r) => r.captures(text).map(|caps| {
+                caps.iter()
+                    .map(|m| m.map_or_else(String::new, |m| m.as_str().to_owned()))
+                    .collect()
+            }),
         }
     }
 }
@@ -354,6 +392,7 @@ pub(crate) struct EventSubscription {
 #[derive(Clone)]
 pub(crate) struct RoutedCommand {
     pub group: Option<String>,
+    pub group_description: Option<String>,
     pub guards: Vec<Guard>,
     pub middlewares: Vec<Middleware>,
     pub command: Command,
@@ -420,6 +459,7 @@ impl Router {
     pub fn command(mut self, command: Command) -> Self {
         self.commands.push(RoutedCommand {
             group: self.name.clone(),
+            group_description: self.description.clone(),
             guards: Vec::new(),
             middlewares: Vec::new(),
             command,
@@ -487,15 +527,19 @@ impl Router {
         self
     }
 
-    /// Merge another [`Router`] into this router, preserving each router's guards and middleware.
+    /// Merge another [`Router`] into this router, preserving each router's guards, middleware, and description.
     pub fn merge(mut self, other: Router) -> Self {
         let other_guards = other.guards;
         let other_mw = other.middlewares;
         let fallback_group = other.name.or_else(|| self.name.clone());
+        let fallback_desc = other.description.or_else(|| self.description.clone());
 
         for mut cmd in other.commands {
             if cmd.group.is_none() {
                 cmd.group = fallback_group.clone();
+            }
+            if cmd.group_description.is_none() {
+                cmd.group_description = fallback_desc.clone();
             }
             let mut g = other_guards.clone();
             g.extend(cmd.guards);
@@ -542,12 +586,12 @@ impl Router {
     ) {
         let Router {
             name,
+            description,
             guards,
             middlewares,
             commands,
             triggers,
             events,
-            ..
         } = self;
 
         let commands = commands
@@ -555,6 +599,9 @@ impl Router {
             .map(|mut c| {
                 if c.group.is_none() {
                     c.group = name.clone();
+                }
+                if c.group_description.is_none() {
+                    c.group_description = description.clone();
                 }
                 let mut g = guards.clone();
                 g.extend(c.guards);
@@ -619,7 +666,11 @@ pub fn format_default_help(commands: &[CommandInfo]) -> String {
 
     for (group, cmds) in groups {
         if let Some(name) = group {
-            lines.push(format!("\n• {name}"));
+            let group_desc = cmds.iter().find_map(|c| c.group_description.as_deref());
+            match group_desc {
+                Some(desc) => lines.push(format!("\n• {name} — {desc}")),
+                None => lines.push(format!("\n• {name}")),
+            }
         } else {
             lines.push(String::new());
         }
@@ -637,5 +688,52 @@ pub fn format_default_help(commands: &[CommandInfo]) -> String {
         }
     }
 
+    lines.join("\n")
+}
+
+/// Format detailed per-command help (e.g. `!help todo`) including aliases, usage,
+/// router description, and nested subcommands.
+pub(crate) fn format_command_help(
+    cmd: &Command,
+    group: Option<&str>,
+    group_description: Option<&str>,
+    prefixes: &[String],
+) -> String {
+    let default_prefix = prefixes.iter().find(|p| !p.is_empty()).map(String::as_str);
+    let fmt_name = |raw: &str| {
+        let already = prefixes
+            .iter()
+            .any(|p| !p.is_empty() && raw.starts_with(p.as_str()));
+        if already {
+            raw.to_owned()
+        } else if let Some(p) = default_prefix {
+            format!("{p}{raw}")
+        } else {
+            raw.to_owned()
+        }
+    };
+    let display = fmt_name(&cmd.name);
+    let mut lines = Vec::new();
+    match &cmd.description {
+        Some(desc) => lines.push(format!("[{display}] {desc}")),
+        None => lines.push(format!("[{display}]")),
+    }
+    if let Some(g) = group {
+        match group_description {
+            Some(gd) => lines.push(format!("분류: {g} ({gd})")),
+            None => lines.push(format!("분류: {g}")),
+        }
+    }
+    if let Some(ref usage) = cmd.usage {
+        lines.push(format!("사용법: {usage}"));
+    }
+    if !cmd.aliases.is_empty() {
+        let aliases: Vec<String> = cmd.aliases.iter().map(|a| fmt_name(a)).collect();
+        lines.push(format!("별칭: {}", aliases.join(", ")));
+    }
+    if !cmd.subcommands.is_empty() {
+        lines.push(String::new());
+        lines.push(cmd.format_group_usage(&display));
+    }
     lines.join("\n")
 }

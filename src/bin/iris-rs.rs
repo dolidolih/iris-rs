@@ -2,6 +2,10 @@ use clap::Parser;
 use iris_rs::cli::{Cli, OutputFormat, run_cli};
 use serde_json::json;
 
+fn is_json_format(val: &str) -> bool {
+    matches!(val, "json" | "jsonl" | "compact")
+}
+
 fn argv_requests_json() -> bool {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -12,14 +16,35 @@ fn argv_requests_json() -> bool {
             return true;
         }
         if let Some(val) = arg.strip_prefix("--format=") {
-            if matches!(val, "json" | "jsonl" | "compact") {
+            if is_json_format(val) {
                 return true;
             }
-        } else if (arg == "--format" || arg == "-f")
-            && let Some(val) = args.next()
-            && matches!(val.as_str(), "json" | "jsonl" | "compact")
-        {
-            return true;
+        } else if let Some(val) = arg.strip_prefix("-f=") {
+            if is_json_format(val) {
+                return true;
+            }
+        } else if arg == "--format" || arg == "-f" {
+            if let Some(val) = args.next()
+                && is_json_format(&val)
+            {
+                return true;
+            }
+        } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
+            // Handle bundled short flags like `-qf json`, `-qf=json`, or `-fjson`.
+            let flags = &arg[1..];
+            if let Some(pos) = flags.find('f') {
+                let tail = &flags[pos + 1..];
+                let val = tail.strip_prefix('=').unwrap_or(tail);
+                if val.is_empty() {
+                    if let Some(next_val) = args.next()
+                        && is_json_format(&next_val)
+                    {
+                        return true;
+                    }
+                } else if is_json_format(val) {
+                    return true;
+                }
+            }
         }
     }
     false

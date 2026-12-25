@@ -199,6 +199,7 @@ Common `v.origin` values:
 - `MSG` — normal incoming message
 - `WRITE` — bot's own outgoing text message
 - `POST` — bot's own outgoing media/file share intent
+- `MCHATLOGS` / `SYNCMSG` — historical sync / multi-device catch-up message logs
 - `NEWMEM` / `DELMEM` — member joined / left
 - `FEED` — system feed (kick, notice, chatroom rename, etc.)
 - `SYNCDLMSG` / `SYNCMODMSG` — deletion marker (`deleted_at > 0`; original row still remains in `db1.chat_logs`! Use `GET /chat/{id}/deleted` to recover)
@@ -224,7 +225,7 @@ FROM db1.chat_logs
 WHERE chat_id = ?
   AND deleted_at = 0
   AND created_at >= ?
-  AND json_extract(v, '$.origin') IN ('MSG', 'WRITE', 'POST')
+  AND CASE WHEN json_valid(v) THEN json_extract(v, '$.origin') ELSE NULL END IN ('MSG', 'WRITE', 'POST')
 GROUP BY user_id
 ORDER BY msg_count DESC
 LIMIT ?

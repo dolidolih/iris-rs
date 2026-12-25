@@ -151,48 +151,58 @@ impl Args {
         out
     }
 
-    /// Check for and remove a boolean flag (e.g. `"--all"` or `"-v"`) anywhere in remaining tokens.
+    /// Check for and remove all occurrences of a boolean flag (e.g. `"--all"` or `"-v"`) anywhere
+    /// in remaining tokens.
     ///
     /// Quoted literal tokens (such as `"--all"`) are never treated as flags.
     pub fn take_flag(&mut self, flag: &str) -> bool {
-        if let Some(rel_idx) = self.tokens[self.cursor..]
+        let mut found = false;
+        while let Some(rel_idx) = self.tokens[self.cursor..]
             .iter()
             .position(|t| !t.quoted && t.value == flag)
         {
             self.remove_token_range(self.cursor + rel_idx, 1);
-            true
-        } else {
-            false
+            found = true;
         }
+        found
     }
 
-    /// Extract and remove a `--key value` or `--key=value` option anywhere in remaining tokens.
+    /// Extract and remove all occurrences of a `--key value` or `--key=value` option anywhere
+    /// in remaining tokens, returning the last value if specified multiple times.
     ///
     /// Quoted literal tokens (such as `"--key"` or `"--key=value"`) are never treated as options.
     pub fn take_option(&mut self, name: &str) -> Option<String> {
-        let (abs, count, val) = self.find_option(name)?;
-        self.remove_token_range(abs, count);
-        Some(val)
+        let mut last_val = None;
+        while let Some((abs, count, val)) = self.find_option(name) {
+            self.remove_token_range(abs, count);
+            last_val = Some(val);
+        }
+        last_val
     }
 
-    /// Extract, remove, and parse a `--key value` or `--key=value` option into `T`.
+    /// Extract, remove, and parse a `--key value` or `--key=value` option into `T`
+    /// (last occurrence wins if repeated).
     ///
-    /// Returns `Ok(None)` if absent, or `Err(Error::InvalidInput)` if present but unparseable
-    /// (without removing the option on parse failure).
+    /// Returns `Ok(None)` if absent, or `Err(Error::InvalidInput)` if present without a value
+    /// or with an unparseable value (without removing any tokens on failure).
     pub fn take_option_as<T>(&mut self, name: &str) -> Result<Option<T>>
     where
         T: FromStr,
         T::Err: std::fmt::Display,
     {
-        let Some((abs, count, raw)) = self.find_option(name) else {
+        let occurrences = self.find_all_options(name)?;
+        let Some((_, _, last_raw)) = occurrences.last() else {
             return Ok(None);
         };
-        let parsed = raw.parse::<T>().map_err(|e| {
+        let parsed = last_raw.parse::<T>().map_err(|e| {
             Error::InvalidInput(format!(
-                "옵션 `{name}`의 값 '{raw}'이(가) 올바르지 않습니다: {e}"
+                "옵션 `{name}`의 값 '{last_raw}'이(가) 올바르지 않습니다: {e}"
             ))
         })?;
-        self.remove_token_range(abs, count);
+        // Remove in reverse order so earlier indices stay valid.
+        for &(abs, count, _) in occurrences.iter().rev() {
+            self.remove_token_range(abs, count);
+        }
         Ok(Some(parsed))
     }
 
@@ -213,6 +223,37 @@ impl Args {
             }
         }
         None
+    }
+
+    fn find_all_options(&self, name: &str) -> Result<Vec<(usize, usize, String)>> {
+        let eq_prefix = format!("{name}=");
+        let slice = &self.tokens[self.cursor..];
+        let mut out = Vec::new();
+        let mut rel_idx = 0;
+        while rel_idx < slice.len() {
+            let tok = &slice[rel_idx];
+            if !tok.quoted {
+                if let Some(val) = tok.value.strip_prefix(&eq_prefix) {
+                    out.push((self.cursor + rel_idx, 1, val.to_owned()));
+                    rel_idx += 1;
+                    continue;
+                }
+                if tok.value == name {
+                    if rel_idx + 1 < slice.len() {
+                        let abs = self.cursor + rel_idx;
+                        let val = self.tokens[abs + 1].value.clone();
+                        out.push((abs, 2, val));
+                        rel_idx += 2;
+                        continue;
+                    }
+                    return Err(Error::InvalidInput(format!(
+                        "옵션 `{name}`에 값이 필요합니다."
+                    )));
+                }
+            }
+            rel_idx += 1;
+        }
+        Ok(out)
     }
 
     /// Remove `count` contiguous tokens starting at `start_idx` and splice their span out of
@@ -288,10 +329,20 @@ fn tokenize(input: &str) -> Vec<TokenSpan> {
                 i += 1;
                 while i < len {
                     let qch = input[i..].chars().next().unwrap();
-                    if qch == '\\' && i + 1 < len {
+                    if quote == '"' && qch == '\\' && i + 1 < len {
                         i += 1;
                         let esc = input[i..].chars().next().unwrap();
-                        val.push(esc);
+                        match esc {
+                            'n' => val.push('\n'),
+                            't' => val.push('\t'),
+                            'r' => val.push('\r'),
+                            '\\' => val.push('\\'),
+                            '"' => val.push('"'),
+                            other => {
+                                val.push('\\');
+                                val.push(other);
+                            }
+                        }
                         i += esc.len_utf8();
                     } else if qch == quote {
                         i += 1;

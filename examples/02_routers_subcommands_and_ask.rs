@@ -9,6 +9,7 @@ use iris_rs::prelude::*;
 
 fn todo_router() -> Router {
     Router::named("할 일")
+        .description("방별 할 일 관리 (NamespacedKv 원자적 저장)")
         .check(Check::is_not_banned())
         .command(
             Command::group("todo")
@@ -24,16 +25,18 @@ fn todo_router() -> Router {
                                 "사용법: !todo add [--urgent] <내용>".into(),
                             ));
                         }
-                        let key = format!("todos:{}", ctx.room.id);
-                        let mut items: Vec<String> =
-                            ctx.kv().get_async(&key).await?.unwrap_or_default();
                         let entry = if urgent {
                             format!("[긴급] {text}")
                         } else {
                             text.to_owned()
                         };
-                        items.push(entry.clone());
-                        ctx.kv().put_async(&key, &items).await?;
+                        let entry_for_store = entry.clone();
+                        let items = ctx
+                            .room_kv()
+                            .update_async("todos", move |items: &mut Vec<String>| {
+                                items.push(entry_for_store);
+                            })
+                            .await?;
                         ctx.reply(format!("추가 완료 (#{}): {entry}", items.len()))
                             .await?;
                         Ok(())
@@ -43,9 +46,8 @@ fn todo_router() -> Router {
                 )
                 .subcommand(
                     Command::new("list", |ctx| async move {
-                        let key = format!("todos:{}", ctx.room.id);
                         let items: Vec<String> =
-                            ctx.kv().get_async(&key).await?.unwrap_or_default();
+                            ctx.room_kv().get_or_default_async("todos").await?;
                         if items.is_empty() {
                             ctx.reply("등록된 할 일이 없습니다.").await?;
                             return Ok(());
@@ -63,14 +65,17 @@ fn todo_router() -> Router {
                     Command::new("done", |ctx| async move {
                         let mut args = ctx.args();
                         let num: usize = args.require("번호")?;
-                        let key = format!("todos:{}", ctx.room.id);
-                        let mut items: Vec<String> =
-                            ctx.kv().get_async(&key).await?.unwrap_or_default();
-                        if num == 0 || num > items.len() {
-                            return Err(Error::InvalidInput("올바른 번호를 입력하세요.".into()));
-                        }
-                        let removed = items.remove(num - 1);
-                        ctx.kv().put_async(&key, &items).await?;
+                        let removed = ctx
+                            .room_kv()
+                            .try_update_async("todos", move |items: &mut Vec<String>| {
+                                if num == 0 || num > items.len() {
+                                    return Err(Error::InvalidInput(
+                                        "올바른 번호를 입력하세요.".into(),
+                                    ));
+                                }
+                                Ok(items.remove(num - 1))
+                            })
+                            .await?;
                         ctx.reply(format!("완료 처리: {removed}")).await?;
                         Ok(())
                     })
@@ -124,17 +129,12 @@ async fn main() -> Result<()> {
 
     let bot = Client::builder(&iris_url)?
         .prefix("!")
+        .reply_on_invalid_input(true)
         .middleware(Middleware::logger())
         .merge(todo_router())
         .merge(game_router())
         .with_help_aliases(["help", "도움말"])
         .on_error(|err| async move {
-            if let Error::InvalidInput(msg) = err.error.as_ref()
-                && let Some(chat) = &err.chat
-            {
-                let _ = chat.reply(msg.clone()).await;
-                return Ok(());
-            }
             tracing::error!(
                 event = %err.event,
                 handler = %err.handler,

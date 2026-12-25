@@ -7,10 +7,10 @@ use serde_json::json;
 
 #[test]
 fn test_endpoint_parsing() {
-    let ep = IrisEndpoint::parse("172.30.10.66:3000").unwrap();
-    assert_eq!(ep.authority(), "172.30.10.66:3000");
-    assert_eq!(ep.http_base(), "http://172.30.10.66:3000");
-    assert_eq!(ep.ws_url(), "ws://172.30.10.66:3000/ws");
+    let ep = IrisEndpoint::parse("192.0.2.10:3000").unwrap();
+    assert_eq!(ep.authority(), "192.0.2.10:3000");
+    assert_eq!(ep.http_base(), "http://192.0.2.10:3000");
+    assert_eq!(ep.ws_url(), "ws://192.0.2.10:3000/ws");
 
     let ep2 = IrisEndpoint::parse("localhost:3000/").unwrap();
     assert_eq!(ep2.http_base(), "http://localhost:3000");
@@ -547,6 +547,323 @@ async fn test_new_args_endpoint_mentions_formatting_and_kakaodb_helpers() -> Res
     let parsed_rx = metas[0].parsed_reactions();
     assert_eq!(parsed_rx.len(), 1);
     assert_eq!(parsed_rx[0].count, 3);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_room_type_message_helpers_args_kv_db_and_missing_table_cache() -> Result<()> {
+    // 1. RoomType alias normalization & Guard::room_type / room_type_is
+    assert_eq!(RoomType::from_wire("OM"), RoomType::OpenMultiChat);
+    assert_eq!(
+        RoomType::from_wire("OpenMultiChat"),
+        RoomType::OpenMultiChat
+    );
+    assert!(RoomType::from_wire("OM").is_openchat());
+    assert!(RoomType::from_wire("OD").is_openchat());
+    assert!(RoomType::from_wire("OM").matches_wire("OpenMultiChat"));
+
+    let guard_bot = Bot::builder("127.0.0.1:3000")?
+        .in_memory_kv()?
+        .prefix("!")
+        .command(
+            Command::new("om", |ctx| async move {
+                ctx.reply("om-ok").await?;
+                Ok(())
+            })
+            .guard(Guard::room_type("OpenMultiChat")),
+        )
+        .command(
+            Command::new("od", |ctx| async move {
+                ctx.reply("od-ok").await?;
+                Ok(())
+            })
+            .guard(Guard::room_type_is(RoomType::OpenDirectChat)),
+        );
+    let gapp = TestApp::new(guard_bot).await?;
+    gapp.seed_room(MockRoom {
+        id: 5001,
+        name: "OpenMulti".into(),
+        room_type: "OM".into(),
+        members: vec![1001],
+    });
+    gapp.seed_room(MockRoom {
+        id: 5002,
+        name: "OpenDirect".into(),
+        room_type: "OD".into(),
+        members: vec![1001],
+    });
+    assert_eq!(
+        gapp.send_in_room(5001, "OpenMulti", "!om").await?.texts(),
+        vec!["om-ok"]
+    );
+    assert!(
+        gapp.send_in_room(5001, "OpenMulti", "!od")
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        gapp.send_in_room(5002, "OpenDirect", "!od").await?.texts(),
+        vec!["od-ok"]
+    );
+
+    // 2. Message helpers: file_attachment, video_url, audio_url, reply_preview, feed_event,
+    //    base == 71 without URLs, leading whitespace, raw["v"] as Object, is_from_bot()
+    let dummy_api = IrisApi::from_url("127.0.0.1:3000")?;
+    let file_msg = Message::from_raw_parts(
+        10,
+        18,
+        "report.pdf".into(),
+        r#"{"name":"report.pdf","size":1234,"url":"https://cdn.example/report.pdf"}"#.into(),
+        json!({}),
+        None,
+        dummy_api.clone(),
+    );
+    let fa = file_msg.file_attachment().expect("file attachment");
+    assert_eq!(fa.name.as_deref(), Some("report.pdf"));
+    assert_eq!(fa.size, Some(1234));
+    assert_eq!(fa.url.as_deref(), Some("https://cdn.example/report.pdf"));
+
+    let vid_msg = Message::from_raw_parts(
+        11,
+        3,
+        "video".into(),
+        r#"{"url":"https://cdn.example/clip.mp4"}"#.into(),
+        json!({}),
+        None,
+        dummy_api.clone(),
+    );
+    assert_eq!(vid_msg.video_url(), Some("https://cdn.example/clip.mp4"));
+
+    let aud_msg = Message::from_raw_parts(
+        12,
+        5,
+        "audio".into(),
+        r#"{"url":"https://cdn.example/voice.m4a"}"#.into(),
+        json!({}),
+        None,
+        dummy_api.clone(),
+    );
+    assert_eq!(aud_msg.audio_url(), Some("https://cdn.example/voice.m4a"));
+
+    let rep_msg = Message::from_raw_parts(
+        13,
+        26,
+        "reply text".into(),
+        r#"{"src_logId":999,"src_message":"original preview"}"#.into(),
+        json!({}),
+        None,
+        dummy_api.clone(),
+    );
+    assert_eq!(rep_msg.reply_preview(), Some("original preview"));
+
+    let feed_msg = Message::from_raw_parts(
+        14,
+        0,
+        r#"{"feedType":4,"members":[{"userId":77,"nickName":"Neo"}]}"#.into(),
+        String::new(),
+        json!({}),
+        None,
+        dummy_api.clone(),
+    );
+    let fe = feed_msg.feed_event().expect("feed event");
+    assert_eq!(fe.feed_type, Some(4));
+    assert_eq!(fe.members.len(), 1);
+    assert_eq!(fe.members[0].user_id, Some(77));
+    assert_eq!(fe.members[0].nickname.as_deref(), Some("Neo"));
+
+    // base == 71 (Feed/Card) without image URLs must NOT produce Some(empty ChatImage)
+    let card_no_img = Message::from_raw_parts(
+        15,
+        71,
+        "card".into(),
+        r#"{"C":{}}"#.into(),
+        json!({}),
+        None,
+        dummy_api.clone(),
+    );
+    assert!(card_no_img.image.is_none());
+
+    // Leading whitespace command parsing
+    let ws_msg = Message::from_raw_parts(
+        16,
+        1,
+        "   !ping hello".into(),
+        String::new(),
+        json!({}),
+        None,
+        dummy_api,
+    );
+    assert_eq!(ws_msg.command, "!ping");
+    assert_eq!(ws_msg.param.as_deref(), Some("hello"));
+
+    // raw["v"] as JSON Object + is_from_bot() checks
+    let obj_bot = Bot::builder("127.0.0.1:3000")?.in_memory_kv()?.on_event(
+        EventKind::Message,
+        |ctx| async move {
+            ctx.reply(format!(
+                "bot={}|at={:?}|prev={:?}|th={:?}",
+                ctx.is_from_bot(),
+                ctx.message.created_at,
+                ctx.message.prev_id,
+                ctx.message.thread_id
+            ))
+            .await?;
+            Ok(())
+        },
+    );
+    let oapp = TestApp::new(obj_bot).await?;
+    let mut raw_ev = TestMessage::new("hi")
+        .created_at(1_710_000_000)
+        .prev_id(50)
+        .thread_id(60)
+        .into_raw_event(100);
+    raw_ev.raw["v"] = json!({ "origin": "MSG", "isMine": true });
+    oapp.server().drain_replies();
+    oapp.bot().handle_raw_event(raw_ev).await?;
+    let o_rep = oapp.server().drain_replies();
+    assert_eq!(
+        o_rep[0].as_text(),
+        Some("bot=true|at=Some(1710000000)|prev=Some(50)|th=Some(60)")
+    );
+
+    // 3. Args: POSIX single quotes, double-quote escapes, duplicate flags/options, dangling take_option_as
+    let mut a = Args::parse(r#"'C:\Users\bot' "a\nb" --flag --flag --k 1 --k 2 --dangling"#);
+    assert_eq!(a.require_str("path")?, r"C:\Users\bot");
+    assert_eq!(a.require_str("text")?, "a\nb");
+    assert!(a.take_flag("--flag"));
+    assert!(!a.take_flag("--flag"));
+    assert_eq!(a.take_option("--k").as_deref(), Some("2"));
+    assert!(a.take_option("--k").is_none());
+    assert!(matches!(
+        a.take_option_as::<u32>("--dangling"),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // 4. fmt::split_chunks & MessageBuilder::auto_fold(0)
+    assert_eq!(split_chunks("a\r\n   \r\nb", 3), vec!["a", "b"]);
+    let no_fold = MessageBuilder::new()
+        .line("x".repeat(100))
+        .auto_fold(0)
+        .build();
+    assert!(!no_fold.contains('\u{200b}'));
+
+    // 5. KvStore::try_update rollback & NamespacedKv::{entries_async, clear_async, get_raw_async}
+    let kv = KvStore::in_memory()?;
+    kv.put("counter", &10i64)?;
+    let rolled: Result<()> = kv.try_update("counter", |cur: &mut i64| {
+        assert_eq!(*cur, 10);
+        *cur = 999;
+        Err(Error::InvalidInput("abort".into()))
+    });
+    assert!(rolled.is_err());
+    assert_eq!(kv.get::<i64>("counter")?, Some(10));
+
+    let ns = kv.namespace("room:1");
+    ns.put_async("a", &1i64).await?;
+    ns.put_async("b", &2i64).await?;
+    assert_eq!(ns.get_raw_async("a").await?, Some(json!(1)));
+    assert_eq!(ns.entries_async::<i64>().await?.len(), 2);
+    assert_eq!(ns.clear_async().await?, 2);
+    assert!(ns.entries_async::<i64>().await?.is_empty());
+
+    // 6. IrisApi::reply_images rejects non-image payload & RecordedReply media helpers
+    let server = MockIrisServer::start().await?;
+    let api = IrisApi::new(server.endpoint().clone());
+    let non_img = api
+        .reply_images(
+            2001,
+            vec![MediaInput::document("doc.pdf", b"%PDF-1.4".to_vec())],
+            None,
+        )
+        .await;
+    assert!(matches!(non_img, Err(Error::InvalidInput(_))));
+
+    api.reply_media(
+        2001,
+        MediaInput::document("notes.txt", b"hello-bytes".to_vec()),
+        None,
+    )
+    .await?;
+    let mrep = server.drain_replies();
+    assert_eq!(mrep[0].media_filename(), Some("notes.txt"));
+    assert_eq!(
+        mrep[0].media_bytes().as_deref(),
+        Some(b"hello-bytes".as_slice())
+    );
+
+    // 7. SearchHit numeric parsers
+    server.seed_chat(
+        TestMessage::new("needle text")
+            .id(808)
+            .from(42, "Neo")
+            .in_room(2001, "TestRoom")
+            .created_at(1_712_345_678)
+            .into_raw_event(808),
+    );
+    let hits = api.search(&SearchRequest::new("needle")).await?;
+    assert_eq!(hits[0].chat_id_i64(), Some(2001));
+    assert_eq!(hits[0].user_id_i64(), Some(42));
+    assert_eq!(hits[0].created_at_i64(), Some(1_712_345_678));
+
+    // 8. KakaoDb backed natively by MockIrisServer + SQLite malformed JSON safety in room_message_stats
+    let db = api.db();
+    let recent = db.recent_logs(2001, 5).await?;
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].message, "needle text");
+    let rinfo = db.room_info(2001).await?.expect("room_info");
+    assert_eq!(rinfo.id, 2001);
+    let stats = db.room_message_stats(2001, 0, 5).await?;
+    assert_eq!(stats.len(), 1);
+    assert_eq!(stats[0].user_id, 42);
+    assert_eq!(stats[0].msg_count, 1);
+
+    // Verify room_message_stats SQL directly in real SQLite with malformed `v` column
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE chat_logs (chat_id INTEGER, user_id INTEGER, deleted_at INTEGER, created_at INTEGER, v TEXT);
+         INSERT INTO chat_logs VALUES (1, 10, 0, 100, '{\"origin\":\"MSG\"}');
+         INSERT INTO chat_logs VALUES (1, 20, 0, 200, 'NOT-VALID-JSON');",
+    )
+    .unwrap();
+    let cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM chat_logs WHERE chat_id = 1 AND deleted_at = 0 \
+             AND CASE WHEN json_valid(v) THEN json_extract(v, '$.origin') ELSE NULL END IN ('MSG', 'WRITE', 'POST')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cnt, 1);
+
+    // 9. User::name() & Avatar::url() cache Ok(None) on missing `db2.friends` table (no repeated retries!)
+    let cache_bot = Bot::builder("127.0.0.1:3000")?.in_memory_kv()?.on_event(
+        EventKind::Message,
+        |ctx| async move {
+            let n1 = ctx.sender.name().await;
+            let n2 = ctx.sender.name().await;
+            let a1 = ctx.sender.avatar().url().await;
+            let a2 = ctx.sender.avatar().url().await;
+            ctx.reply(format!("{n1:?}|{n2:?}|{a1:?}|{a2:?}")).await?;
+            Ok(())
+        },
+    );
+    let capp = TestApp::new(cache_bot).await?;
+    capp.server().simulate_missing_table("db2.friends");
+    capp.server().reset_query_count();
+    let mut ev_missing = TestMessage::new("ping").from(8888, "").into_raw_event(900);
+    ev_missing.sender = None;
+    capp.server().drain_replies();
+    capp.bot().handle_raw_event(ev_missing).await?;
+    let creps = capp.server().drain_replies();
+    assert_eq!(creps[0].as_text(), Some("None|None|None|None"));
+    // Each of name() and avatar().url() should query db2.open_chat_member + db2.friends ONCE (4 queries max),
+    // NOT 8 queries from retrying on the second call!
+    assert!(
+        capp.server().query_count() <= 4,
+        "expected cached None on missing table, got {} queries",
+        capp.server().query_count()
+    );
 
     Ok(())
 }

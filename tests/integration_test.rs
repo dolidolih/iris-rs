@@ -1104,3 +1104,400 @@ async fn test_webhook_secret_chunked_and_legacy_sql_fallback() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_bot_v2_dx_help_captures_unknown_shutdown_dedup_daily_and_errors() -> Result<()> {
+    // 1. Bot::validate() rejects empty prefix, duplicate help triggers, EventKind::Error,
+    //    duplicate job names, and invalid daily_at schedules.
+    assert!(
+        Client::builder("127.0.0.1:3000")?
+            .in_memory_kv()?
+            .prefix("")
+            .validate()
+            .is_err()
+    );
+    assert!(
+        Client::builder("127.0.0.1:3000")?
+            .in_memory_kv()?
+            .with_help_aliases(["!help", "!HELP"])
+            .validate()
+            .is_err()
+    );
+    assert!(
+        Client::builder("127.0.0.1:3000")?
+            .in_memory_kv()?
+            .on_event(EventKind::Error, |_| async { Ok(()) })
+            .validate()
+            .is_err()
+    );
+    assert!(
+        Client::builder("127.0.0.1:3000")?
+            .in_memory_kv()?
+            .every("dup", Duration::from_secs(60), |_| async { Ok(()) })
+            .every("dup", Duration::from_secs(120), |_| async { Ok(()) })
+            .validate()
+            .is_err()
+    );
+    assert!(
+        Client::builder("127.0.0.1:3000")?
+            .in_memory_kv()?
+            .daily_at_kst("bad_hour", 25, 0, |_| async { Ok(()) })
+            .validate()
+            .is_err()
+    );
+
+    // 2. Comprehensive DX bot: Router::description, !help <cmd>, regex captures, unknown command,
+    //    dedup middleware, global typed error + no double on_error, router middleware attribution,
+    //    max_reply_chars, ask_choice, daily_at_kst, on_shutdown.
+    let saw_typed_invalid_in_global_mw = Arc::new(AtomicUsize::new(0));
+    let mw_flag = saw_typed_invalid_in_global_mw.clone();
+    let shutdown_fired = Arc::new(AtomicUsize::new(0));
+    let shut_flag = shutdown_fired.clone();
+
+    let mod_router = Router::named("Moderation")
+        .description("Room moderation & admin tools")
+        .layer(Middleware::new("router-block", |ctx, next| async move {
+            if ctx.text().contains("mw-fail") {
+                return Err(Error::InvalidInput("blocked-in-mw".into()));
+            }
+            next.run(ctx).await
+        }))
+        .command(
+            Command::new("kick", |ctx| async move {
+                let target = ctx.args().require_str("대상")?;
+                ctx.reply(format!("kicked:{target}")).await?;
+                Ok(())
+            })
+            .usage("!kick <대상>")
+            .desc("사용자를 추방합니다"),
+        );
+
+    let bot = Client::builder("127.0.0.1:3000")?
+        .in_memory_kv()?
+        .prefix("!")
+        .with_help("help")
+        .reply_on_invalid_input(true)
+        .max_reply_chars(200)
+        .webhook_secret("wh-sec")
+        .middleware(Middleware::dedup(Duration::from_secs(60)))
+        .middleware(Middleware::new("global-wrap", move |ctx, next| {
+            let flag = mw_flag.clone();
+            async move {
+                let res = next.run(ctx).await;
+                if let Err(Error::InvalidInput(_)) = &res {
+                    flag.fetch_add(1, Ordering::SeqCst);
+                }
+                res.map_err(|e| e.with_context("global-mw"))
+            }
+        }))
+        .router(mod_router)
+        .on_command("long", |ctx| async move {
+            ctx.reply("a".repeat(250)).await?;
+            Ok(())
+        })
+        .on_command("chunk10", |ctx| async move {
+            Reply::text("1234567890abcdefghij")
+                .auto_chunk(10)
+                .send(&ctx)
+                .await?;
+            Ok(())
+        })
+        .on_command("choose", |ctx| async move {
+            let pick = ctx
+                .ask_choice(
+                    "메뉴를 고르세요",
+                    &["아메리카노", "라떼", "녹차"],
+                    Duration::from_secs(2),
+                )
+                .await?;
+            ctx.reply(format!("picked={pick:?}")).await?;
+            Ok(())
+        })
+        .on_regex_captures(r"order#(\d+)-(\w+)", |ctx, caps| async move {
+            let id = ctx.capture(1).unwrap_or("-");
+            let item = caps.get(2).map(String::as_str).unwrap_or("-");
+            ctx.reply(format!("ord:{id}:{item}")).await?;
+            Ok(())
+        })?
+        .on_unknown_command(|ctx| async move {
+            ctx.reply(format!("unknown:{}", ctx.command())).await?;
+            Ok(())
+        })
+        .daily_at_kst("morning", 9, 0, |app| async move {
+            app.send_text(2001, "good-morning").await?;
+            Ok(())
+        })
+        .on_shutdown(move |app| {
+            let c = shut_flag.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                app.send_text(2001, "bye-shutdown").await?;
+                Ok(())
+            }
+        })
+        .on_new_member(|ctx| async move {
+            ctx.reply(format!("hi@{}#{}", ctx.room.id, ctx.sender_name()))
+                .await?;
+            Ok(())
+        })
+        .on_del_member(|ctx| async move {
+            ctx.reply(format!("bye@{}#{}", ctx.room.id, ctx.sender_name()))
+                .await?;
+            Ok(())
+        });
+
+    bot.validate()?;
+    let manifest = bot.manifest_json().to_string();
+    assert!(manifest.contains("Room moderation & admin tools"));
+
+    let app = TestApp::new(bot).await?;
+
+    // !help includes Router::description, and !HELP <cmd> (case-insensitive) renders detailed help
+    let help_all = app.send_message("!HELP").await?;
+    let help_joined = help_all.texts().join("");
+    assert!(help_joined.contains("Room moderation & admin tools"));
+    assert!(help_joined.contains("Moderation"));
+
+    let help_cmd = app.send_message("!help kick").await?;
+    let help_cmd_joined = help_cmd.texts().join("");
+    assert!(help_cmd_joined.contains("!kick <대상>"));
+    assert!(help_cmd_joined.contains("사용자를 추방합니다"));
+
+    // Regex captures
+    let cap = app.send_message("check order#42-coffee please").await?;
+    assert_eq!(cap.texts().join(""), "ord:42:coffee");
+
+    // Unknown command
+    let unk = app.send_message("!doesnotexist").await?;
+    assert_eq!(unk.texts().join(""), "unknown:!doesnotexist");
+
+    // Middleware::dedup drops duplicate message ID
+    let first = app.send(TestMessage::new("!kick bob").id(7777)).await?;
+    assert_eq!(first.texts(), vec!["kicked:bob"]);
+    let dup = app.send(TestMessage::new("!kick bob").id(7777)).await?;
+    assert!(dup.is_empty());
+
+    // Handler InvalidInput -> global middleware sees typed InvalidInput, replies once, and on_error fires ONCE (not twice!)
+    app.take_errors();
+    let bad = app.send_message("!kick").await?;
+    assert!(!bad.is_empty());
+    assert!(bad.texts().join("").contains("대상"));
+    assert_eq!(saw_typed_invalid_in_global_mw.load(Ordering::SeqCst), 1);
+    let errs = app.take_errors();
+    assert_eq!(errs.len(), 1, "expected single on_error call, got {errs:?}");
+    assert_eq!(errs[0].handler, "kick");
+
+    // Router middleware error is attributed to "middleware" and does NOT fire reply_on_invalid_input
+    let mw_err_replies = app.send_message("!kick mw-fail").await?;
+    assert!(
+        mw_err_replies.is_empty(),
+        "router middleware error must not auto-reply as handler InvalidInput"
+    );
+    let mw_errs = app.take_errors();
+    assert_eq!(mw_errs.len(), 1);
+    assert_eq!(mw_errs[0].event_kind, "middleware");
+    assert_eq!(mw_errs[0].handler, "router-block");
+
+    // max_reply_chars(200) auto-chunks long ctx.reply(...) and Reply::auto_chunk(10) overrides per-reply
+    let long_rep = app.send_message("!long").await?;
+    assert_eq!(long_rep.texts().len(), 2);
+    assert_eq!(long_rep.texts()[0].len(), 200);
+    assert_eq!(long_rep.texts()[1].len(), 50);
+
+    let chunk10 = app.send_message("!chunk10").await?;
+    assert_eq!(chunk10.texts(), vec!["1234567890", "abcdefghij"]);
+
+    // ask_choice matches 1-based number ("2") and label ("녹차")
+    let h1 = app.spawn(TestMessage::new("!choose").from(1001, "Alice"));
+    app.wait_for_replies(1, Duration::from_secs(1)).await;
+    app.dispatch(TestMessage::new("2").from(1001, "Alice"))
+        .await?;
+    h1.await.unwrap()?;
+    let c1 = app.server().drain_replies();
+    let c1_joined: String = c1.iter().filter_map(|r| r.as_text()).collect();
+    assert!(c1_joined.contains("picked=Some(1)"), "got {c1_joined}");
+
+    let h2 = app.spawn(TestMessage::new("!choose").from(1001, "Alice"));
+    app.wait_for_replies(1, Duration::from_secs(1)).await;
+    app.dispatch(TestMessage::new("녹차").from(1001, "Alice"))
+        .await?;
+    h2.await.unwrap()?;
+    let c2 = app.server().drain_replies();
+    let c2_joined: String = c2.iter().filter_map(|r| r.as_text()).collect();
+    assert!(c2_joined.contains("picked=Some(2)"), "got {c2_joined}");
+
+    // daily_at_kst via run_job, on_shutdown via trigger_shutdown, room-scoped member triggers, send_webhook
+    let daily = app.run_job("morning").await?;
+    assert_eq!(daily.texts().join(""), "good-morning");
+
+    let shut = app.trigger_shutdown().await?;
+    assert_eq!(shut.texts().join(""), "bye-shutdown");
+    assert_eq!(shutdown_fired.load(Ordering::SeqCst), 1);
+
+    let nm = app
+        .trigger_new_member_in_room(4040, "VIP", 55, "Eve")
+        .await?;
+    assert_eq!(nm.texts().join(""), "hi@4040#Eve");
+    let dm = app
+        .trigger_del_member_in_room(4040, "VIP", 55, "Eve")
+        .await?;
+    assert_eq!(dm.texts().join(""), "bye@4040#Eve");
+
+    let wh = app
+        .send_webhook(TestMessage::new("!kick frank"), Some("wh-sec"))
+        .await?;
+    assert_eq!(wh.texts().join(""), "kicked:frank");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_webhook_411_and_async_shutdown_drain_and_slowloris() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let server = MockIrisServer::start().await?;
+    let completed = Arc::new(AtomicUsize::new(0));
+    let comp_c = completed.clone();
+
+    let bot = Client::builder(server.url())?
+        .in_memory_kv()?
+        .prefix("!")
+        .webhook_timeout(Duration::from_secs(10))
+        .webhook_async_dispatch(true)
+        .auto_fetch_long_message(false)
+        .on_command("slow", move |ctx| {
+            let c = comp_c.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                c.fetch_add(1, Ordering::SeqCst);
+                ctx.reply("slow-done").await?;
+                Ok(())
+            }
+        });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let wh_bot = bot.clone();
+    let handle = tokio::spawn(async move {
+        wh_bot
+            .serve_webhook_listener(listener, async move {
+                let _ = rx.await;
+            })
+            .await
+    });
+
+    // 1. POST without Content-Length or Transfer-Encoding: chunked -> 411 Length Required
+    {
+        let mut tcp = tokio::net::TcpStream::connect(addr).await?;
+        tcp.write_all(b"POST /webhook HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await?;
+        let mut resp = String::new();
+        tcp.read_to_string(&mut resp).await?;
+        assert!(
+            resp.starts_with("HTTP/1.1 411 Length Required"),
+            "expected 411, got: {resp}"
+        );
+    }
+
+    // 2. Open an idle slowloris connection that never finishes sending headers
+    let _slowloris = {
+        let mut tcp = tokio::net::TcpStream::connect(addr).await?;
+        tcp.write_all(b"POST /webhook HTTP/1.1\r\nHost: localhost\r\n")
+            .await?;
+        tcp
+    };
+
+    // 3. Send an async webhook event -> gets 200 OK immediately, then immediately trigger shutdown
+    let ev = TestMessage::new("!slow").into_raw_event(9090);
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/webhook"))
+        .json(&ev)
+        .send()
+        .await?;
+    assert_eq!(resp.status().as_u16(), 200);
+
+    let start = tokio::time::Instant::now();
+    let _ = tx.send(());
+    handle.await.unwrap()?;
+    let elapsed = start.elapsed();
+
+    // Must drain the acknowledged async event AND must NOT wait 10s for slowloris connection!
+    assert_eq!(completed.load(Ordering::SeqCst), 1);
+    assert_eq!(server.recorded_replies()[0].as_text(), Some("slow-done"));
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "shutdown should interrupt slowloris promptly, took {elapsed:?}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "kakaolink")]
+#[tokio::test]
+async fn test_kakaolink_offline_bot_integration_receiver_id_and_http_error() -> Result<()> {
+    let bot = Client::builder("127.0.0.1:3000")?
+        .in_memory_kv()?
+        .prefix("!")
+        .with_kakaolink_config("MOCK_APP_KEY", "https://bot.example.com")?
+        .on_command("card", |ctx| async move {
+            ctx.reply_kakaolink(12345, serde_json::json!({ "TITLE": "Hello Card" }))
+                .await?;
+            Ok(())
+        });
+
+    let app = TestApp::new(bot).await?;
+    // Two rooms with identical title "DupRoom" to verify receiver_id disambiguation!
+    app.seed_room(iris_rs::testing::MockRoom {
+        id: 3001,
+        name: "DupRoom".into(),
+        room_type: "MultiChat".into(),
+        members: vec![1001],
+    });
+    app.seed_room(iris_rs::testing::MockRoom {
+        id: 3002,
+        name: "DupRoom".into(),
+        room_type: "MultiChat".into(),
+        members: vec![1001],
+    });
+
+    app.send_in_room(3002, "DupRoom", "!card").await?;
+    let sent = app.drain_kakaolinks();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].app_key, "MOCK_APP_KEY");
+    assert_eq!(sent[0].template_id, Some(12345));
+    assert_eq!(sent[0].template_args["TITLE"], "Hello Card");
+    assert_eq!(sent[0].receiver_id, Some(3002));
+    assert_eq!(sent[0].receiver_title.as_deref(), Some("DupRoom"));
+    // Cold start logged in once before the first /picker/link
+    assert_eq!(app.server().kakaolink_login_count(), 1);
+
+    // HTTP 400 on /picker/link must NOT trigger a wasted re-login!
+    app.server()
+        .set_fail_kakaolink_picker_status(Some((400, "bad template".into())));
+    app.take_errors();
+    app.send_in_room(3002, "DupRoom", "!card").await?;
+    assert_eq!(app.server().kakaolink_login_count(), 1);
+    let errs = app.take_errors();
+    assert_eq!(errs.len(), 1);
+    assert!(errs[0].message.contains("400"));
+
+    // Bot::with_kakaolink_from_kv() loads config from KV automatically
+    let kv = KvStore::in_memory()?;
+    kv.set_kakaolink_config("KV_APP_KEY", "https://kv.example.com")?;
+    let kv_bot = Client::with_parts(IrisEndpoint::parse("127.0.0.1:3000")?, kv)
+        .prefix("!")
+        .with_kakaolink_from_kv()
+        .on_command("kvcard", |ctx| async move {
+            ctx.reply_kakaolink(777, serde_json::json!({ "K": "V" }))
+                .await?;
+            Ok(())
+        });
+    let kv_app = TestApp::with_existing_kv(kv_bot).await?;
+    kv_app.send_message("!kvcard").await?;
+    let kv_sent = kv_app.recorded_kakaolinks();
+    assert_eq!(kv_sent.len(), 1);
+    assert_eq!(kv_sent[0].app_key, "KV_APP_KEY");
+    assert_eq!(kv_sent[0].template_id, Some(777));
+
+    Ok(())
+}

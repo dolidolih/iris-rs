@@ -19,9 +19,13 @@ use crate::api::{
 };
 use crate::args::Args;
 use crate::error::{Error, Result};
-use crate::fmt::{Reply, read_more};
+use crate::fmt::{Reply, read_more, split_chunks};
+#[cfg(feature = "kakaolink")]
+use crate::kakaolink::{IrisLink, KakaoLinkSendRequest, SearchFrom};
 use crate::kv::{KvStore, NamespacedKv};
 use crate::models::{EventKind, Message, RawIrisEvent, Room, User};
+
+static NEXT_DISPATCH_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Thread-safe type map holding user-registered shared bot state (`bot.with_state(...)`).
 #[derive(Debug, Default, Clone)]
@@ -55,6 +59,8 @@ pub struct CommandInfo {
     pub description: Option<String>,
     pub usage: Option<String>,
     pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_description: Option<String>,
     pub subcommands: Vec<String>,
     pub hidden: bool,
 }
@@ -211,8 +217,33 @@ impl Drop for ParkedPermitGuard {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            if let Some(ref slot) = self.slot {
-                slot.parked.fetch_sub(1, Ordering::AcqRel);
+            if let Some(slot) = self.slot.take() {
+                let prev = slot.parked.fetch_sub(1, Ordering::AcqRel);
+                if prev == 1 && !slot.finished.load(Ordering::Acquire) {
+                    // Best-effort non-blocking reacquire when dropped early (e.g. external timeout/select!).
+                    if let Ok(p) = slot.sem.clone().try_acquire_owned() {
+                        let mut guard = slot.permit.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_none()
+                            && slot.parked.load(Ordering::Acquire) == 0
+                            && !slot.finished.load(Ordering::Acquire)
+                        {
+                            *guard = Some(p);
+                        }
+                    } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            if let Ok(p) = slot.sem.clone().acquire_owned().await
+                                && slot.parked.load(Ordering::Acquire) == 0
+                                && !slot.finished.load(Ordering::Acquire)
+                            {
+                                let mut guard =
+                                    slot.permit.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard.is_none() {
+                                    *guard = Some(p);
+                                }
+                            }
+                        });
+                    }
+                }
             }
         }
     }
@@ -272,6 +303,9 @@ pub struct AppContext {
     exclusive_waiters: ExclusiveWaiters,
     auto_fetch_long_message: bool,
     allow_self_commands: bool,
+    max_reply_chars: Option<usize>,
+    #[cfg(feature = "kakaolink")]
+    kakaolink: Option<IrisLink>,
     permit_slot: Option<ConcurrencyPermitSlot>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -288,6 +322,8 @@ impl AppContext {
         exclusive_waiters: ExclusiveWaiters,
         auto_fetch_long_message: bool,
         allow_self_commands: bool,
+        max_reply_chars: Option<usize>,
+        #[cfg(feature = "kakaolink")] kakaolink: Option<IrisLink>,
         permit_slot: Option<ConcurrencyPermitSlot>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Self {
@@ -301,9 +337,31 @@ impl AppContext {
             exclusive_waiters,
             auto_fetch_long_message,
             allow_self_commands,
+            max_reply_chars,
+            #[cfg(feature = "kakaolink")]
+            kakaolink,
             permit_slot,
             shutdown_rx,
         }
+    }
+
+    /// Configured automatic text-reply chunk limit (`Bot::max_reply_chars`), if any.
+    pub fn max_reply_chars(&self) -> Option<usize> {
+        self.max_reply_chars
+    }
+
+    /// Access the bot-configured [`IrisLink`] client (`Bot::with_kakaolink*`).
+    #[cfg(feature = "kakaolink")]
+    pub fn kakaolink(&self) -> Result<&IrisLink> {
+        self.kakaolink
+            .as_ref()
+            .ok_or_else(|| Error::KakaoLink(crate::kakaolink::KakaoLinkError::MissingConfig))
+    }
+
+    /// Access the bot-configured [`IrisLink`] client as `Option<&IrisLink>`.
+    #[cfg(feature = "kakaolink")]
+    pub fn try_kakaolink(&self) -> Option<&IrisLink> {
+        self.kakaolink.as_ref()
     }
 
     pub(crate) fn park_concurrency_permit(&self) -> ParkedPermitGuard {
@@ -426,6 +484,10 @@ pub struct ChatContext {
     subcommand_path: Option<String>,
     /// Shifted parameter string when dispatched via a subcommand.
     subcommand_param: Option<String>,
+    /// Monotonic per-dispatch identifier (stable across clones & subcommands for this event).
+    dispatch_id: u64,
+    /// Regex capture groups populated for `on_regex` / `on_regex_captures` triggers (`0` = full match).
+    captures: Arc<Vec<String>>,
 }
 
 impl ChatContext {
@@ -436,9 +498,12 @@ impl ChatContext {
         auto_fetch_long_message: bool,
     ) -> Result<Self> {
         let raw = raw_event.raw;
-        let v_str = raw.get("v").and_then(Value::as_str).unwrap_or("");
-        let v = serde_json::from_str::<Value>(v_str)
-            .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+        let v = match raw.get("v") {
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                .unwrap_or_else(|_| Value::Object(serde_json::Map::new())),
+            Some(Value::Object(map)) => Value::Object(map.clone()),
+            _ => Value::Object(serde_json::Map::new()),
+        };
 
         let chat_id = raw
             .get("chat_id")
@@ -451,6 +516,9 @@ impl ChatContext {
             .and_then(json_as_i64)
             .unwrap_or(0);
         let msg_type = raw.get("type").and_then(json_as_i32).unwrap_or(0);
+        let created_at = raw.get("created_at").and_then(json_as_i64);
+        let prev_id = raw.get("prev_id").and_then(json_as_i64);
+        let thread_id = raw.get("thread_id").and_then(json_as_i64);
 
         let msg_text = raw
             .get("message")
@@ -483,11 +551,13 @@ impl ChatContext {
             v,
             raw_event.extension,
             app.api().clone(),
-        );
+        )
+        .with_row_meta(created_at, prev_id, thread_id);
         if auto_fetch_long_message {
             message.maybe_fetch_long_message(app.api()).await;
         }
         let event = EventKind::from_origin(message.origin());
+        let dispatch_id = NEXT_DISPATCH_ID.fetch_add(1, Ordering::Relaxed);
 
         Ok(Self {
             room,
@@ -498,6 +568,8 @@ impl ChatContext {
             app,
             subcommand_path: None,
             subcommand_param: None,
+            dispatch_id,
+            captures: Arc::new(Vec::new()),
         })
     }
 
@@ -509,6 +581,27 @@ impl ChatContext {
         cloned.message.has_param = rest_param.as_deref().is_some_and(|p| !p.trim().is_empty());
         cloned.message.param = rest_param;
         cloned
+    }
+
+    /// Create a derived context carrying regex capture groups (`0` = full match, `1..` = groups).
+    pub(crate) fn with_captures(&self, captures: Vec<String>) -> Self {
+        let mut cloned = self.clone();
+        cloned.captures = Arc::new(captures);
+        cloned
+    }
+
+    pub(crate) fn dispatch_id(&self) -> u64 {
+        self.dispatch_id
+    }
+
+    /// Regex capture groups for `on_regex` / `on_regex_captures` triggers (`[0]` is the full match).
+    pub fn captures(&self) -> &[String] {
+        &self.captures
+    }
+
+    /// Convenience accessor for a single regex capture group (`0` = full match, `1` = first group).
+    pub fn capture(&self, index: usize) -> Option<&str> {
+        self.captures.get(index).map(String::as_str)
     }
 
     // ── Quick Accessors ────────────────────────────────────────────────────────
@@ -554,7 +647,20 @@ impl ChatContext {
     }
 
     /// Returns `true` if this message was sent by the bot itself.
+    ///
+    /// Checks `EventKind::SelfMessage` (`WRITE`/`POST`), `extension.is_mine`, `v["isMine"]`,
+    /// and resolved `bot_id == sender.id`, covering OpenChat (distinct 19-digit profile IDs)
+    /// and webhook runs before `/config` is resolved.
     pub fn is_from_bot(&self) -> bool {
+        if self.event == EventKind::SelfMessage {
+            return true;
+        }
+        if self.message.extension.as_ref().and_then(|ext| ext.is_mine) == Some(true) {
+            return true;
+        }
+        if self.message.v.get("isMine").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
         self.bot_id()
             .is_some_and(|id| id != 0 && id == self.sender.id)
     }
@@ -631,9 +737,38 @@ impl ChatContext {
         reply.send(self).await
     }
 
-    /// Reply with text to the current room.
+    /// Reply with text to the current room (automatically chunked if `Bot::max_reply_chars` is set).
     pub async fn reply(&self, message: impl Into<String>) -> Result<ApiResponse> {
-        self.api().reply(self.room.id, message, None).await
+        let text = message.into();
+        if let Some(limit) = self.app.max_reply_chars()
+            && text.chars().count() > limit
+        {
+            let mut last = None;
+            for chunk in split_chunks(&text, limit) {
+                last = Some(self.api().reply(self.room.id, chunk, None).await?);
+            }
+            return Ok(last.unwrap_or(ApiResponse {
+                success: true,
+                message: Some("No-op empty reply".into()),
+            }));
+        }
+        self.api().reply(self.room.id, text, None).await
+    }
+
+    /// Access the bot-configured [`IrisLink`] client (`Bot::with_kakaolink*`).
+    #[cfg(feature = "kakaolink")]
+    pub fn kakaolink(&self) -> Result<&IrisLink> {
+        self.app.kakaolink()
+    }
+
+    /// Send a KakaoLink custom template directly to the current chat room (`ctx.room.name` / `ctx.room.id`).
+    #[cfg(feature = "kakaolink")]
+    pub async fn reply_kakaolink(&self, template_id: i64, template_args: Value) -> Result<()> {
+        let link = self.app.kakaolink()?;
+        let req = KakaoLinkSendRequest::new(self.room.name.clone(), template_id, template_args)
+            .search_from(SearchFrom::Chatrooms)
+            .receiver_id(self.room.id);
+        link.send(req).await
     }
 
     /// Reply with KakaoTalk's collapsible `"전체보기"` (Read More) fold.
@@ -652,7 +787,7 @@ impl ChatContext {
         text: impl AsRef<str>,
         max_chars: usize,
     ) -> Result<Vec<ApiResponse>> {
-        let chunks = split_text_chunks(text.as_ref(), max_chars);
+        let chunks = split_chunks(text.as_ref(), max_chars);
         let mut responses = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             responses.push(self.reply(chunk).await?);
@@ -903,6 +1038,42 @@ impl ChatContext {
         Ok(parse_confirm_reply(reply.text()))
     }
 
+    /// Send a numbered menu (`1. ...`, `2. ...`) and wait for the sender to pick an index
+    /// (by 1-based number or exact option text). Returns `Ok(Some(zero_based_index))`, or
+    /// `Ok(None)` on timeout, shutdown, `"취소"`/`"cancel"`, or invalid selection.
+    pub async fn ask_choice<S: AsRef<str>>(
+        &self,
+        prompt: impl AsRef<str>,
+        options: &[S],
+        timeout: Duration,
+    ) -> Result<Option<usize>> {
+        if options.is_empty() {
+            return Ok(None);
+        }
+        let mut text = String::from(prompt.as_ref());
+        text.push('\n');
+        for (i, opt) in options.iter().enumerate() {
+            text.push_str(&format!("{}. {}\n", i + 1, opt.as_ref()));
+        }
+        text.push_str("(번호를 입력하거나 '취소'를 입력하세요)");
+
+        let Some(reply) = self.ask(text, timeout).await? else {
+            return Ok(None);
+        };
+        let raw = reply.text().trim();
+        let lower = raw.to_ascii_lowercase();
+        if matches!(lower.as_str(), "취소" | "!취소" | "cancel" | "c") {
+            return Ok(None);
+        }
+        if let Ok(num) = raw.parse::<usize>()
+            && num >= 1
+            && num <= options.len()
+        {
+            return Ok(Some(num - 1));
+        }
+        Ok(options.iter().position(|o| o.as_ref().trim() == raw))
+    }
+
     // ── Conversation Navigation & Inspection ───────────────────────────────────
 
     /// Fetch the original message that this message is replying to (`attachment.src_logId`).
@@ -969,7 +1140,12 @@ impl ChatContext {
             Err(_) => {}
         }
 
-        let max_depth = n.min(200);
+        if n > 200 {
+            return Err(Error::InvalidInput(
+                "legacy SQL fallback supports at most n <= 200".into(),
+            ));
+        }
+        let max_depth = n;
         const SQL: &str = r#"
             WITH RECURSIVE ChatHistory AS (
                 SELECT *, 0 AS depth, ',' || CAST(id AS TEXT) || ',' AS visited
@@ -1030,7 +1206,12 @@ impl ChatContext {
             Err(_) => {}
         }
 
-        let max_depth = n.min(200);
+        if n > 200 {
+            return Err(Error::InvalidInput(
+                "legacy SQL fallback supports at most n <= 200".into(),
+            ));
+        }
+        let max_depth = n;
         const SQL: &str = r#"
             WITH RECURSIVE ChatHistory AS (
                 SELECT *, 0 AS depth, ',' || CAST(id AS TEXT) || ',' AS visited
@@ -1182,61 +1363,6 @@ fn parse_confirm_reply(text: &str) -> Option<bool> {
     }
 }
 
-fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let max_chars = max_chars.max(1);
-    let mut chunks = Vec::new();
-    let mut remaining = text;
-
-    while !remaining.is_empty() {
-        let mut char_iter = remaining.char_indices();
-        let limit_byte = match char_iter.nth(max_chars) {
-            Some((byte_idx, _)) => byte_idx,
-            None => {
-                chunks.push(remaining.to_owned());
-                break;
-            }
-        };
-
-        let window = &remaining[..limit_byte];
-        let rest = &remaining[limit_byte..];
-
-        if let Some(after_nl) = rest.strip_prefix('\n') {
-            chunks.push(window.strip_suffix('\r').unwrap_or(window).to_owned());
-            remaining = after_nl;
-            continue;
-        }
-        if rest.starts_with(char::is_whitespace) {
-            chunks.push(window.to_owned());
-            remaining = rest.trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
-            continue;
-        }
-        if let Some(nl_pos) = window.rfind('\n')
-            && nl_pos > 0
-        {
-            let head = &window[..nl_pos];
-            chunks.push(head.strip_suffix('\r').unwrap_or(head).to_owned());
-            remaining = &remaining[nl_pos + 1..];
-            continue;
-        }
-        if let Some(ws_pos) = window.rfind(char::is_whitespace)
-            && ws_pos > 0
-        {
-            chunks.push(window[..ws_pos].to_owned());
-            remaining =
-                remaining[ws_pos..].trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
-            continue;
-        }
-
-        chunks.push(window.to_owned());
-        remaining = rest;
-    }
-
-    chunks
-}
-
 fn is_endpoint_unsupported(err: &Error) -> bool {
     matches!(
         err,
@@ -1269,15 +1395,17 @@ mod tests {
     #[test]
     fn test_split_text_chunks_and_confirm_tokens() {
         assert_eq!(
-            split_text_chunks("line1\nline2\nline3", 6),
+            split_chunks("line1\nline2\nline3", 6),
             vec!["line1", "line2", "line3"]
         );
-        assert_eq!(split_text_chunks("aaa bbb ccc", 7), vec!["aaa bbb", "ccc"]);
+        assert_eq!(split_chunks("aaa bbb ccc", 7), vec!["aaa bbb", "ccc"]);
         assert_eq!(
-            split_text_chunks("가나다라마바사", 3),
+            split_chunks("가나다라마바사", 3),
             vec!["가나다", "라마바", "사"]
         );
-        assert!(split_text_chunks("", 10).is_empty());
+        assert_eq!(split_chunks("   abcdef", 5), vec!["   ab", "cdef"]);
+        assert_eq!(split_chunks("a\r\nb\r\nc", 2), vec!["a", "b", "c"]);
+        assert!(split_chunks("", 10).is_empty());
 
         for yes in ["네", "예", "응", "ㅇ", "ㅇㅇ", "y", "YES", "Ok", "확인"] {
             assert_eq!(parse_confirm_reply(yes), Some(true), "token={yes}");

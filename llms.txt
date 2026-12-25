@@ -29,21 +29,15 @@ use iris_rs::prelude::*;
 async fn main() -> Result<()> {
     let bot = Client::from_env()?
         .prefix("!")
+        .reply_on_invalid_input(true)
         .middleware(Middleware::logger())
+        .middleware(Middleware::dedup(Duration::from_secs(60)))
         .check(Check::is_not_banned())
         .on_command("ping", |ctx| async move {
             ctx.reply("pong!").await?;
             Ok(())
         })
-        .with_help_aliases(["help", "도움말"])
-        .on_error(|err| async move {
-            if let Error::InvalidInput(msg) = err.error.as_ref()
-                && let Some(chat) = &err.chat
-            {
-                let _ = chat.reply(msg.clone()).await;
-            }
-            Ok(())
-        });
+        .with_help_aliases(["help", "도움말"]);
 
     bot.validate()?;
     bot.run().await
@@ -99,10 +93,10 @@ Quote-aware `Args` methods:
 - `args.next::<T>() -> Result<Option<T>>` (any `FromStr`)
 - `args.require::<T>("name") -> Result<T>` (returns `Error::InvalidInput`)
 - `args.rest() -> &str` (automatically excludes flags/options removed via `take_flag`/`take_option`)
-- `args.take_flag("--verbose") -> bool`
-- `args.take_option("--room") -> Option<String>` (supports `--room="dev team"` embedded quotes)
-- Prefix note: when `.prefix("!")` is set, bare words without `!` do NOT trigger commands unless a command opts in via `.no_prefix()`. Multiline inputs (`!cmd\nbody`) are parsed automatically.
-- `Error::InvalidInput` note: `ctx.require_param()?` and `args.require::<T>()?` return `Error::InvalidInput(msg)`. Reply `msg` inside `.on_error(...)` so users see friendly usage errors in chat!
+- `args.take_flag("--verbose") -> bool` (strips all duplicate occurrences)
+- `args.take_option("--room") -> Option<String>` / `args.take_option_as::<T>("--n") -> Result<Option<T>>` (supports `--room="dev team"`, POSIX single quotes `'...'`, double-quote escapes `\"`, `\n`, `\t`; last duplicate wins)
+- Prefix note: when `.prefix("!")` is set, bare words without `!` do NOT trigger commands unless a command opts in via `.no_prefix()`. Multiline inputs (`!cmd\nbody`) and leading whitespace are parsed automatically. `!help <cmd>` shows detailed per-command help and `Router::description(...)` appears in `!help` & `manifest_json()`.
+- `Error::InvalidInput` note: `ctx.require_param()?` and `args.require::<T>()?` return `Error::InvalidInput(msg)`. Enable `.reply_on_invalid_input(true)` (or handle in `.on_error(...)`) so users automatically see friendly usage errors in chat!
 
 ---
 
@@ -120,7 +114,7 @@ Built-in `Check` (alias for `Guard`):
 - `Check::not_self()`
 - `Check::room_staff()` (OpenChat `HOST` or `MANAGER`)
 - `Check::in_rooms([id1, id2])` / `Check::exclude_rooms([id])`
-- `Check::room_type("MultiChat")`
+- `Check::room_type("OpenMultiChat")` / `Check::room_type_is(RoomType::OpenMultiChat)` (automatically normalizes wire aliases `"OM"` ↔ `"OpenMultiChat"`, `"OD"` ↔ `"OpenDirectChat"`)
 - `Check::cooldown_per_user(Duration)` / `Check::cooldown_per_user_or_reply(Duration, "...")`
 - `Check::cooldown_per_room(Duration)` / `Check::cooldown_per_room_or_reply(Duration, "...")`
 - `Check::predicate("name", |ctx| ...)` / `Check::custom("name", |ctx| async move { ... })`
@@ -128,6 +122,7 @@ Built-in `Check` (alias for `Guard`):
 Built-in `Middleware`:
 - `Middleware::logger()` — logs room, sender, event, command, latency
 - `Middleware::ignore_self()` — skips bot's own messages
+- `Middleware::dedup(Duration)` — drops duplicate message IDs within a TTL window (prevents double execution on webhook retries or WS reconnects)
 - `Middleware::new("name", |ctx, next| async move { ... next.run(ctx).await })`
 
 ---
@@ -150,33 +145,35 @@ async fn quiz(ctx: ChatContext) -> Result<()> {
     Ok(())
 }
 ```
-Also: `ctx.wait_for_event(timeout, pred)` (any `EventKind`), `ctx.wait_for_message(timeout, pred)`, `ctx.wait_for_room_message(timeout, pred)`, `ctx.wait_for_user_reply(timeout)`. Note: `ctx.ask` consumes the user's answer so normal commands/triggers do not double-reply.
+Also: `ctx.ask_parsed::<T>(prompt, timeout)`, `ctx.confirm(prompt, timeout)` (KR/EN yes/no), `ctx.ask_choice(prompt, &["A", "B"], timeout) -> Result<Option<usize>>` (matches 1-based number or label), `ctx.wait_for_event(timeout, pred)`, `ctx.wait_for_message(timeout, pred)`, `ctx.wait_for_room_message(timeout, pred)`, `ctx.wait_for_user_reply(timeout)`. Note: `ctx.ask*` / `ctx.confirm` consume the user's answer exclusively and park the concurrency permit so `max_concurrency(1)` never deadlocks.
 
 ---
 
 ## 7. Sending Replies, Media & Formatting
 
-- `ctx.reply("text").await?`
+- `ctx.reply("text").await?` (auto-chunks when `.max_reply_chars(n)` is configured on `Bot`)
+- `ctx.reply_chunks("very long...", 1500).await?`
 - `ctx.reply_read_more("요약 (클릭)", long_body).await?` (KakaoTalk `"전체보기"` fold)
+- `ctx.reply_kakaolink(template_id, json!({...})).await?` (requires `Bot::with_kakaolink*`)
 - `ctx.reply_to(room_id, "text").await?`
 - `ctx.reply_thread("text", thread_id).await?`
 - `ctx.reply_image(MediaInput::file("a.png")).await?` (also `MediaInput::bytes(...)`, `MediaInput::named_image(...)`, `MediaInput::url(...)`)
 - `ctx.reply_images(vec![...]).await?`
 - `ctx.reply_media(MediaInput::video("clip.mp4", bytes)).await?` (also `audio`, `document`)
 - `ctx.reply_file("report.pdf", bytes).await?`
-- Fluent builder: `ctx.send(Reply::builder(MessageBuilder::new().title("상태").field("CPU", "12%")).thread(tid)).await?`
+- Fluent builder: `ctx.send(Reply::builder(MessageBuilder::new().title("상태").field("CPU", "12%").auto_fold(200)).auto_chunk(1500).thread(tid)).await?`
 
 ---
 
 ## 8. Context Inspection, `ctx.db()` & Iris v0.36 APIs
 
 On `ChatContext`:
-- Text / Command / Args: `ctx.text()`, `ctx.command()`, `ctx.param()`, `ctx.require_param()?`, `ctx.args()`, `ctx.is_from_bot()`, `ctx.is_admin()?`, `ctx.is_banned()?`
-- Room: `ctx.room.id`, `ctx.room.name`, `ctx.room.room_type().await`, `ctx.room.members().await`, `ctx.room.meta().await`, `ctx.room.links().await`, `ctx.room.messages(&query).await`
+- Text / Command / Args: `ctx.text()`, `ctx.command()`, `ctx.param()`, `ctx.require_param()?`, `ctx.args()`, `ctx.captures()`, `ctx.capture(1)`, `ctx.is_from_bot()`, `ctx.is_admin_async().await?`, `ctx.is_banned_async().await?`
+- Room: `ctx.room.id`, `ctx.room.name`, `ctx.room.room_type().await`, `ctx.room.room_type_enum().await`, `ctx.room.members().await`, `ctx.room.meta().await`, `ctx.room.links().await`, `ctx.room.messages(&query).await`
 - Sender: `ctx.sender.id`, `ctx.sender_name()`, `ctx.sender.name().await`, `ctx.sender.member_type().await`, `ctx.sender.avatar().url().await`, `ctx.sender.avatar().bytes().await`
-- Message: `ctx.message.id`, `ctx.message.msg`, `ctx.message.msg_type`, `ctx.message.base_type()`, `ctx.message.is_openchat()`, `ctx.message.type_name()`, `ctx.message.is_reply()`, `ctx.message.is_thread()`, `ctx.message.src_log_id()`, `ctx.message.is_file_attachment()`, `ctx.message.image_urls()`, `ctx.message.image` (`ChatImage::download_all().await?`)
+- Message: `ctx.message.id`, `ctx.message.msg`, `ctx.message.msg_type`, `ctx.message.created_at`, `ctx.message.prev_id`, `ctx.message.thread_id`, `ctx.message.base_type()`, `ctx.message.is_openchat()`, `ctx.message.type_name()`, `ctx.message.is_reply()`, `ctx.message.is_thread()`, `ctx.message.src_log_id()`, `ctx.message.reply_preview()`, `ctx.message.is_file_attachment()`, `ctx.message.file_attachment()`, `ctx.message.video_url()`, `ctx.message.audio_url()`, `ctx.message.feed_event()`, `ctx.message.image_urls()`, `ctx.message.image` (`ChatImage::download_all().await?`)
 - History / Meta: `ctx.get_source().await?` (replied-to message), `ctx.get_previous_chat(n).await?`, `ctx.get_next_chat(n).await?`, `ctx.get_reactions().await?`, `ctx.get_deleted_recovery().await?`
-- Stores & Clients: `ctx.db()` (`KakaoDb` typed SQL facade), `ctx.kv()` (`KvStore` — prefer `get_async`/`put_async`/`delete_async`/`is_admin_async`), `ctx.state::<T>()?`, `ctx.try_state::<T>()`, `ctx.api()` (`IrisApi`)
+- Stores & Clients: `ctx.db()` (`KakaoDb`), `ctx.room_kv()` / `ctx.user_kv()` (`NamespacedKv` with `get_async`/`put_async`/`update_async`/`try_update_async`/`entries_async`/`clear_async`), `ctx.kv()` (`KvStore`), `ctx.kakaolink()?`, `ctx.state::<T>()?`, `ctx.try_state::<T>()`, `ctx.api()` (`IrisApi`)
 
 On `IrisApi`:
 - `reply`, `reply_images`, `reply_media`
@@ -196,40 +193,59 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-let bot = Client::from_env()?           // or Client::builder(&iris_url)?
+let bot = Client::from_env()?           // or Client::builder(&iris_url)? (lazy KV!)
     .prefixes(["!", "/"])
+    .reply_on_invalid_input(true)
+    .max_reply_chars(2000)              // optional automatic chunking for long replies
     .kv_path("iris.db")?                // or .in_memory_kv()?
     .with_state(Arc::new(AtomicU64::new(0)))
+    .with_kakaolink_from_kv()           // or .with_kakaolink_config(app_key, origin)?
     .http_timeout(Duration::from_secs(15))
+    .connect_timeout(Duration::from_secs(5))
+    .ws_connect_timeout(Duration::from_secs(10))
     .max_download_bytes(25 * 1024 * 1024)
     .max_get_retries(2)
     .on_ready(|app| async move { Ok(()) })          // fires once on initial connect
     .on_reconnect(|app| async move { Ok(()) })      // fires on subsequent reconnects
+    .on_shutdown(|app| async move { Ok(()) })       // fires after graceful drain
     .on_new_member(|ctx| async move { Ok(()) })     // also on_del_member, on_deleted
-    .on_prefix("공지:", |ctx| async move { Ok(()) }) // also on_regex(r"^!roll (\d+)$", ...)
-    .on_error(|err| async move {
-        if let Error::InvalidInput(msg) = err.error.as_ref()
-            && let Some(chat) = &err.chat
-        {
-            let _ = chat.reply(msg.clone()).await;
-        }
+    .on_prefix("공지:", |ctx| async move { Ok(()) })
+    .on_regex_captures(r"^!roll (\d+)$", |ctx, caps| async move {
+        ctx.reply(format!("roll: {}", caps[1])).await?;
+        Ok(())
+    })?
+    .on_unknown_command(|ctx| async move {
+        ctx.reply(format!("알 수 없는 명령어: {}", ctx.command())).await?;
+        Ok(())
+    })
+    .daily_at_kst("morning", 9, 0, |app| async move {
+        app.send_text(123456789, "좋은 아침!").await?;
         Ok(())
     })
     .every("hourly-ping", Duration::from_secs(3600), |app| async move {
         app.send_text(123456789, "정시 알림!").await?;
         Ok(())
-    }); // or .every_immediate(...)
+    }); // or .every_immediate(...), .daily_at_utc(...), .daily_at(...)
 
-bot.validate()?;                        // detect duplicate command/alias/help collisions
+bot.validate()?;                        // detect duplicate command/alias/help/job/prefix errors
 let manifest = bot.manifest_json();     // structured JSON manifest for AI introspection
 // Run via WebSocket (`bot.run().await`)
 // OR Iris HTTP webhook (`bot.serve_webhook("0.0.0.0:8080").await` / `bot.handle_webhook_json(raw).await`)
-// Non-blocking SQLite KV wrappers: `ctx.kv().get_async(...)`, `put_async(...)`, `is_admin_async(...)`
 ```
 
 KakaoLink (feature `kakaolink`, enabled by default):
 ```rust
-let link = IrisLink::from_kv(&iris_url, bot.ensure_kv()?)?; // or IrisLink::new(&iris_url, app_key, origin)?
+// First-class Bot integration (also testable offline in TestApp via `app.recorded_kakaolinks()`!):
+let bot = Client::from_env()?
+    .prefix("!")
+    .with_kakaolink_from_kv()
+    .on_command("카드", |ctx| async move {
+        ctx.reply_kakaolink(12345, serde_json::json!({"TITLE": "알림"})).await?;
+        Ok(())
+    });
+
+// Or standalone:
+let link = IrisLink::from_default_kv(&iris_url)?;
 link.send_simple("내 채팅방", 12345, serde_json::json!({"key": "value"})).await?;
 ```
 
@@ -253,28 +269,27 @@ async fn test_my_bot() -> Result<()> {
     let replies = app.send_message("!ping").await?;
     assert_eq!(replies.texts(), vec!["pong!"]);
 
-    // Seed users, rooms, chats, OpenChat roles, bans, or raw SQL mocks
+    // Seed users, rooms, chats, OpenChat roles (`1=HOST, 2=NORMAL, 4=MANAGER, 8=BOT`), bans, or raw SQL mocks
     app.add_admin(42)?;
     app.ban_user(77)?;
     app.server().seed_room(MockRoom { id: 3001, name: "Dev".into(), room_type: "OM".into(), members: vec![42] });
-    app.server().seed_room_member_type(3001, 42, "HOST");
-    app.server().mock_query("FROM db1.chat_logs", vec![]);
+    app.server().seed_room_member_type(3001, 42, 1);
 
     let replies = app
-        .send(TestMessage::new("!admin-only").from(42, "Admin").in_room(3001, "Dev"))
+        .send(TestMessage::new("!admin-only").from(42, "Admin").in_room(3001, "Dev").openchat())
         .await?;
     assert!(!replies.is_empty());
 
-    // Multi-turn `ctx.ask(...)` testing via `app.spawn` + `wait_for_replies`
+    // Multi-turn `ctx.ask(...)` testing via `app.spawn` + `wait_for_replies` + `app.dispatch`
     let handle = app.spawn(TestMessage::new("!퀴즈").from(1001, "Alice"));
     let prompts = app.wait_for_replies(1, Duration::from_secs(2)).await;
     assert_eq!(prompts.len(), 1);
-    let _ = app.send(TestMessage::new("서울").from(1001, "Alice")).await?;
+    app.dispatch(TestMessage::new("서울").from(1001, "Alice")).await?;
     handle.await.unwrap()?;
     Ok(())
 }
 ```
-Also: `TestApp::with_existing_kv(bot)` (preserves custom `KvStore`), `TestMessage::as_reply_to(src_id, src_msg)`, `TestMessage::as_thread_reply_to(src_id, src_msg)`, `TestMessage::with_origin("NEWMEM")`, `app.server().seed_user(...)`, `app.server().seed_chat(...)`.
+Also: `TestApp::with_existing_kv(bot)`, `app.errors()` / `app.take_errors()` / `app.last_error()`, `app.recorded_kakaolinks()` / `app.drain_kakaolinks()`, `app.trigger_ready()`, `app.trigger_shutdown()`, `app.run_job("name")`, `app.send_webhook(msg, secret)`, `app.trigger_new_member_in_room(...)`, `app.trigger_del_member_in_room(...)`, `TestMessage::{as_reply_to(src_id), as_thread_reply_to(src_id), origin("NEWMEM"), with_image_urls(...), with_file(...), with_mentions(...), self_message(...), feed(...)}`, `RecordedReply::{media_bytes(), media_filename()}`. `MockIrisServer` natively backs `ctx.db()` queries (`recent_logs`, `room_info`, `room_message_stats`, etc.) from `seed_chat`/`seed_room`.
 
 ---
 
@@ -293,15 +308,15 @@ All commands honor `--url <IRIS_URL>` (`IRIS_URL` / `.env`), `--db <PATH>` (`IRI
 - `iris-rs search "키워드" [--room <room_id>] [--user <uid>] [--types text] [--from <epoch>] [--to <epoch>] [--limit 20]`
 - `iris-rs query "<SQL>" [bind...] [--bind-str <val>]` (`--bind-str` is repeatable and forces SQL string binding without i64 coercion)
 - `iris-rs decrypt <enc> <b64_ciphertext> [--user-id <uid>]`
-- `iris-rs kakaolink config <app_key> <origin>` / `iris-rs kakaolink send "방이름" 12345 [--args '{"k":"v"}'] [--contains] [--from all|friends|chatrooms] [--room-type all|open-multi|multi|direct] [--app-key <k>] [--origin <o>]`
+- `iris-rs kakaolink config <app_key> <origin>` / `iris-rs kakaolink send "방이름" 12345 [--args '{"k":"v"}'] [--contains] [--from all|friends|chatrooms] [--room-type all|open-multi|open-direct|multi|direct|memo] [--app-key <k>] [--origin <o>]`
 - `iris-rs config get` / `iris-rs config set <endpoint|botname|dbrate|sendrate|botport|types|extension|systemevents> <value>`
 - `iris-rs daemon <stop|restart>`
 - `iris-rs purge-logs --days <N> --yes` (destructive; requires positive finite `--days` and `--yes`)
 - `iris-rs admin add|del|list`, `iris-rs ban add|del|list [user_id]`, `iris-rs kv get|put [--string]|del|list|search|search-key|search-json` (lists support true JSONL)
 - `iris-rs init [dir] [--template modular|minimal] [--iris-url <url>] [--iris-rs-path <path> | --iris-rs-version <ver>] [--force]` (scaffolded binary supports `--validate` and `--manifest`)
-- `iris-rs service create [--endpoint <url>] [--name <svc>] [--user <user>] [--binary <bin>] [--env-file <.env>] [--working-dir <dir>] [--enable] [--dry-run]` (supports `--json` with `--dry-run`) | `start|stop|restart|status [name]`
-- `iris-rs schema [--live] [--table db1.chat_logs]` — Print KakaoTalk 26.10+ DB schema cheatsheet or introspect live DB tables/columns
-- `iris-rs llms` — Print this reference
+- `iris-rs service create [--endpoint <url>] [--name <svc>] [--user <user>] [--binary <bin>] [--env-file <.env>] [--working-dir <dir>] [--user-service] [--no-endpoint-arg] [--enable] [--dry-run]` (supports `--json` and non-root `--user-service`) | `start|stop|restart|status [name] [--user-service]`
+- `iris-rs schema [--live] [--table db1.chat_logs]` — Print KakaoTalk 26.10+ DB schema cheatsheet (supports `--json`) or introspect live DB tables/columns
+- `iris-rs llms` — Print this reference (supports `--json`)
 
 ---
 

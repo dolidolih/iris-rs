@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::error::Result;
-use crate::models::ChatContext;
+use crate::models::{ChatContext, RoomType};
 
 /// Boxed `Send` future alias used internally by guards and handlers.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -240,7 +240,13 @@ impl Guard {
                 let ctx = ctx.clone();
                 let msg = msg.clone();
                 Box::pin(async move {
-                    if ctx.kv().is_admin_async(ctx.sender.id).await? {
+                    let admins = ctx.kv().admins_async().await?;
+                    if admins.is_empty() {
+                        tracing::warn!(
+                            "admin list is empty during is_admin_or_reply check; run `iris-rs admin add <user_id>`"
+                        );
+                    }
+                    if admins.contains(&ctx.sender.id) {
                         Ok(GuardOutcome::Allow)
                     } else {
                         Ok(GuardOutcome::deny_with_reply(msg))
@@ -304,16 +310,23 @@ impl Guard {
         Self::predicate("exclude_rooms", move |ctx| !excluded.contains(&ctx.room.id))
     }
 
-    /// Allow only rooms whose `room.room_type().await` matches `expected` (e.g. `"MultiChat"`, `"DirectChat"`).
+    /// Allow only rooms whose `room.room_type().await` matches `expected` (normalizing KakaoDB
+    /// and KakaoLink aliases so e.g. `"OM"` and `"OpenMultiChat"` both match).
     pub fn room_type(expected: impl Into<String>) -> Self {
-        let expected = expected.into();
+        let expected_str = expected.into();
+        let expected_enum = RoomType::from_wire(&expected_str);
         Self {
-            name: format!("room_type({expected})"),
+            name: format!("room_type({expected_str})"),
             check: Arc::new(move |ctx| {
                 let ctx = ctx.clone();
-                let expected = expected.clone();
+                let expected_enum = expected_enum.clone();
                 Box::pin(async move {
-                    if ctx.room.room_type().await == Some(expected.as_str()) {
+                    if ctx
+                        .room
+                        .room_type()
+                        .await
+                        .is_some_and(|rt| expected_enum.matches_wire(rt))
+                    {
                         Ok(GuardOutcome::Allow)
                     } else {
                         Ok(GuardOutcome::deny())
@@ -322,6 +335,11 @@ impl Guard {
             }),
             commit: None,
         }
+    }
+
+    /// Typed variant of [`Guard::room_type`] accepting a [`RoomType`] enum.
+    pub fn room_type_is(expected: RoomType) -> Self {
+        Self::room_type(expected.as_db_str())
     }
 
     /// Rate-limit a command/plugin per user. Silently drops requests during the cooldown window.
@@ -353,6 +371,7 @@ impl Guard {
         #[derive(Clone, Copy)]
         struct CooldownEntry {
             last_used: Instant,
+            last_dispatch_id: u64,
             last_msg_id: i64,
         }
         struct CooldownState {
@@ -374,6 +393,7 @@ impl Guard {
             // such as `has_param` does not penalize the user).
             check: Arc::new(move |ctx| {
                 let key = if by_room { ctx.room.id } else { ctx.sender.id };
+                let dispatch_id = ctx.dispatch_id();
                 let msg_id = ctx.message.id;
                 let allowed = {
                     let st = check_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -381,8 +401,9 @@ impl Guard {
                     match st.entries.get(&key) {
                         Some(entry) if now.duration_since(entry.last_used) < duration => {
                             // Allow sibling handlers on the same router to execute for the exact
-                            // same incoming message without self-denying.
-                            msg_id != 0 && entry.last_msg_id == msg_id
+                            // same incoming dispatch/message without self-denying.
+                            entry.last_dispatch_id == dispatch_id
+                                || (msg_id != 0 && entry.last_msg_id == msg_id)
                         }
                         _ => true,
                     }
@@ -399,13 +420,16 @@ impl Guard {
             // Phase 2: atomically re-check, record timestamp, and periodically prune expired keys.
             commit: Some(Arc::new(move |ctx| {
                 let key = if by_room { ctx.room.id } else { ctx.sender.id };
+                let dispatch_id = ctx.dispatch_id();
                 let msg_id = ctx.message.id;
                 let mut st = commit_state.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
                 if let Some(entry) = st.entries.get(&key)
                     && now.duration_since(entry.last_used) < duration
                 {
-                    if msg_id != 0 && entry.last_msg_id == msg_id {
+                    if entry.last_dispatch_id == dispatch_id
+                        || (msg_id != 0 && entry.last_msg_id == msg_id)
+                    {
                         return Ok(GuardOutcome::Allow);
                     }
                     return Ok(GuardOutcome::Deny(commit_deny.clone()));
@@ -425,6 +449,7 @@ impl Guard {
                     key,
                     CooldownEntry {
                         last_used: now,
+                        last_dispatch_id: dispatch_id,
                         last_msg_id: msg_id,
                     },
                 );

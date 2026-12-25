@@ -23,35 +23,51 @@ pub fn read_more(summary: impl AsRef<str>, body: impl AsRef<str>) -> String {
 }
 
 /// Split `text` into UTF-8 char-safe chunks of at most `max_chars` Unicode scalar values,
-/// preferring newline (`\n`) boundaries, then whitespace boundaries, and finally exact
+/// preferring newline (`\n` / `\r\n`) boundaries, then whitespace boundaries, and finally exact
 /// character boundaries when a single token exceeds `max_chars`.
 ///
-/// If `max_chars == 0`, it is treated as `1`. Returns an empty `Vec` for empty input.
+/// Normalizes `\r\n` to `\n`, avoids emitting blank whitespace-only chunks, and treats
+/// `max_chars == 0` as `1`. Returns an empty `Vec` for empty input.
 pub fn split_chunks(text: &str, max_chars: usize) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
+    let normalized = if text.contains('\r') {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
     let max_chars = max_chars.max(1);
     let mut chunks = Vec::new();
-    let mut remaining = text;
+    let mut remaining = normalized.as_ref();
 
     while !remaining.is_empty() {
         let Some((limit_byte, next_ch)) = remaining.char_indices().nth(max_chars) else {
-            chunks.push(remaining.to_owned());
+            let tail = remaining.trim_end_matches('\r');
+            if !tail.trim().is_empty() || chunks.is_empty() {
+                chunks.push(tail.to_owned());
+            }
             break;
         };
 
         // If the character immediately after the max_chars window is a newline or whitespace,
         // split cleanly right at limit_byte without breaking a word or line.
         if next_ch == '\n' {
-            chunks.push(remaining[..limit_byte].to_owned());
+            let part = remaining[..limit_byte].trim_end_matches('\r');
+            if !part.trim().is_empty() {
+                chunks.push(part.to_owned());
+            }
             remaining = &remaining[limit_byte + 1..];
             continue;
         }
         if next_ch.is_whitespace() {
-            chunks.push(remaining[..limit_byte].to_owned());
+            let part = remaining[..limit_byte].trim_end();
+            if !part.is_empty() {
+                chunks.push(part.to_owned());
+            }
             let after = &remaining[limit_byte..];
-            remaining = after.trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
+            let trimmed = after.trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
+            remaining = trimmed.strip_prefix('\n').unwrap_or(trimmed);
             continue;
         }
 
@@ -60,8 +76,9 @@ pub fn split_chunks(text: &str, max_chars: usize) -> Vec<String> {
         // 1. Prefer splitting at the last newline inside the window.
         if let Some(nl_pos) = window.rfind('\n')
             && nl_pos > 0
+            && !window[..nl_pos].trim().is_empty()
         {
-            chunks.push(window[..nl_pos].to_owned());
+            chunks.push(window[..nl_pos].trim_end_matches('\r').to_owned());
             remaining = &remaining[nl_pos + 1..];
             continue;
         }
@@ -72,7 +89,14 @@ pub fn split_chunks(text: &str, max_chars: usize) -> Vec<String> {
         {
             chunks.push(window[..ws_pos].trim_end().to_owned());
             let after = &remaining[ws_pos + ws_ch.len_utf8()..];
-            remaining = after.trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
+            let trimmed = after.trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
+            remaining = trimmed.strip_prefix('\n').unwrap_or(trimmed);
+            continue;
+        }
+
+        // If the entire window is only whitespace, skip it rather than emitting a blank chunk.
+        if window.trim().is_empty() {
+            remaining = remaining[limit_byte..].trim_start_matches(|c: char| c.is_whitespace());
             continue;
         }
 
@@ -155,10 +179,14 @@ impl MessageBuilder {
     }
 
     /// Automatically fold the built message behind KakaoTalk's `"전체보기"` separator when
-    /// its character length exceeds `threshold_chars` and no explicit [`Self::read_more`] body
-    /// was configured.
+    /// its character length exceeds `threshold_chars` (`>= 1`) and no explicit [`Self::read_more`]
+    /// body was configured. Passing `0` disables auto-folding.
     pub fn auto_fold(mut self, threshold_chars: usize) -> Self {
-        self.auto_fold_threshold = Some(threshold_chars);
+        self.auto_fold_threshold = if threshold_chars == 0 {
+            None
+        } else {
+            Some(threshold_chars)
+        };
         self
     }
 
@@ -199,6 +227,7 @@ pub struct Reply {
     text: Option<String>,
     images: Vec<MediaInput>,
     media: Option<MediaInput>,
+    max_chunk_chars: Option<usize>,
 }
 
 impl Reply {
@@ -210,6 +239,7 @@ impl Reply {
             text: Some(content.into()),
             images: Vec::new(),
             media: None,
+            max_chunk_chars: None,
         }
     }
 
@@ -231,6 +261,7 @@ impl Reply {
             text: None,
             images: vec![image.into()],
             media: None,
+            max_chunk_chars: None,
         }
     }
 
@@ -242,6 +273,7 @@ impl Reply {
             text: None,
             images: Vec::new(),
             media: Some(media),
+            max_chunk_chars: None,
         }
     }
 
@@ -275,13 +307,33 @@ impl Reply {
         self
     }
 
+    /// Automatically split long text payloads into chunks of at most `max_chars` characters
+    /// (passing `0` disables chunking).
+    pub fn auto_chunk(mut self, max_chars: usize) -> Self {
+        self.max_chunk_chars = if max_chars == 0 {
+            None
+        } else {
+            Some(max_chars)
+        };
+        self
+    }
+
     /// Send this reply using `ctx`.
     pub async fn send(self, ctx: &ChatContext) -> Result<ApiResponse> {
         let room_id = self.room_id.unwrap_or(ctx.room.id);
         let mut last_resp = None;
+        let effective_chunk = self.max_chunk_chars.or_else(|| ctx.app.max_reply_chars());
 
         if let Some(text) = self.text {
-            last_resp = Some(ctx.api().reply(room_id, text, self.thread_id).await?);
+            if let Some(limit) = effective_chunk
+                && text.chars().count() > limit
+            {
+                for chunk in split_chunks(&text, limit) {
+                    last_resp = Some(ctx.api().reply(room_id, chunk, self.thread_id).await?);
+                }
+            } else {
+                last_resp = Some(ctx.api().reply(room_id, text, self.thread_id).await?);
+            }
         }
         if !self.images.is_empty() {
             last_resp = Some(

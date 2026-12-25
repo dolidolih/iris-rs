@@ -1,12 +1,90 @@
 //! Chat room model with lazy-cached type lookup and modern Iris helpers.
 
+use std::fmt;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
 use crate::api::{IrisApi, MessagePage, RoomMember, RoomMessagesQuery};
 use crate::error::Result;
+
+/// Normalized KakaoTalk chat room type bridging KakaoDB wire codes (`"OM"`, `"OD"`, `"MultiChat"`, ...)
+/// and KakaoLink picker room types (`"OpenMultiChat"`, `"OpenDirectChat"`, ...).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RoomType {
+    /// OpenChat group room (`"OM"` / `"OpenMultiChat"`).
+    OpenMultiChat,
+    /// OpenChat 1:1 room (`"OD"` / `"OpenDirectChat"`).
+    OpenDirectChat,
+    /// Standard group chat (`"MultiChat"`).
+    MultiChat,
+    /// Standard 1:1 chat (`"DirectChat"`).
+    DirectChat,
+    /// KakaoTalk Channel / PlusFriend chat (`"PlusChat"`).
+    PlusChat,
+    /// Chat with self (`"MemoChat"`).
+    MemoChat,
+    /// Any other unrecognized wire string.
+    Other(String),
+}
+
+impl RoomType {
+    /// Parse a room type string from KakaoDB (`chat_rooms.type`), Iris `/rooms`, or KakaoLink.
+    pub fn from_wire(raw: &str) -> Self {
+        match raw.trim() {
+            "OM" | "OpenMultiChat" => Self::OpenMultiChat,
+            "OD" | "OpenDirectChat" => Self::OpenDirectChat,
+            "MultiChat" => Self::MultiChat,
+            "DirectChat" => Self::DirectChat,
+            "PlusChat" => Self::PlusChat,
+            "MemoChat" => Self::MemoChat,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+
+    /// Canonical KakaoDB `chat_rooms.type` wire string.
+    pub fn as_db_str(&self) -> &str {
+        match self {
+            Self::OpenMultiChat => "OM",
+            Self::OpenDirectChat => "OD",
+            Self::MultiChat => "MultiChat",
+            Self::DirectChat => "DirectChat",
+            Self::PlusChat => "PlusChat",
+            Self::MemoChat => "MemoChat",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+
+    /// Returns `true` if `raw` normalizes to the same [`RoomType`] (e.g. `"OM"` matches `"OpenMultiChat"`).
+    pub fn matches_wire(&self, raw: &str) -> bool {
+        Self::from_wire(raw) == *self
+    }
+
+    /// Returns `true` for OpenChat rooms (`OpenMultiChat` or `OpenDirectChat`).
+    pub const fn is_openchat(&self) -> bool {
+        matches!(self, Self::OpenMultiChat | Self::OpenDirectChat)
+    }
+}
+
+impl fmt::Display for RoomType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_db_str())
+    }
+}
+
+impl From<&str> for RoomType {
+    fn from(value: &str) -> Self {
+        Self::from_wire(value)
+    }
+}
+
+impl From<RoomType> for String {
+    fn from(value: RoomType) -> Self {
+        value.as_db_str().to_owned()
+    }
+}
 
 /// A KakaoTalk chat room.
 #[derive(Debug, Clone)]
@@ -64,6 +142,11 @@ impl Room {
             .await
             .ok()
             .and_then(|opt| opt.as_deref())
+    }
+
+    /// Lazy-cached normalized [`RoomType`] enum (`OpenMultiChat`, `MultiChat`, `DirectChat`, etc.).
+    pub async fn room_type_enum(&self) -> Option<RoomType> {
+        self.room_type().await.map(RoomType::from_wire)
     }
 
     /// Fetch full room metadata (`GET /room/{id}`, Iris v0.36+).

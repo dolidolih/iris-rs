@@ -19,16 +19,33 @@
 
 ## Quick Start (Rust SDK)
 
+Add `iris-rs` to your `Cargo.toml` (Rust Edition 2024):
+
+```toml
+[dependencies]
+# Disable default `cli` feature when using `iris-rs` purely as a library:
+iris-rs = { git = "https://github.com/dolidolih/iris-rs", default-features = false, features = ["kakaolink"] }
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"
+```
+
+| Cargo Feature | Default | Included |
+|---|---|---|
+| `cli` | **ON** | `iris-rs` CLI binary (`clap`, `tokio/process`) |
+| `kakaolink` | **ON** | `IrisLink`, `KakaoLink`, `Bot::with_kakaolink*`, `ctx.reply_kakaolink`, `iris-rs kakaolink` |
+| `image` | OFF | Pixel decoding via `ChatImage::decode_all()` & `Avatar::decode()` (raw byte download/upload works without it) |
+
 ```rust
+use std::time::Duration;
 use iris_rs::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let iris_url = std::env::var("IRIS_URL").unwrap_or_else(|_| "127.0.0.1:3000".into());
-
-    let bot = Client::builder(&iris_url)?
+    let bot = Client::from_env()?                  // loads IRIS_URL / .env lazily
         .prefix("!")
+        .reply_on_invalid_input(true)              // auto-reply on Args/require_param errors
         .middleware(Middleware::logger())
+        .middleware(Middleware::dedup(Duration::from_secs(60)))
         .check(Check::is_not_banned())
         .on_command("hi", |ctx| async move {
             ctx.reply(format!("안녕하세요, {}님!", ctx.sender_name())).await?;
@@ -40,19 +57,21 @@ async fn main() -> Result<()> {
                 .subcommand(
                     Command::new("add", |ctx| async move {
                         let item = ctx.require_param()?;
-                        let mut todos: Vec<String> =
-                            ctx.kv().get_async("todos").await?.unwrap_or_default();
-                        todos.push(item.to_string());
-                        ctx.kv().put_async("todos", &todos).await?;
-                        ctx.reply(format!("추가됨: {item}")).await?;
+                        let todos = ctx
+                            .room_kv()
+                            .update_async("todos", |todos: &mut Vec<String>| {
+                                todos.push(item.to_string());
+                            })
+                            .await?;
+                        ctx.reply(format!("추가됨 (#{}): {item}", todos.len()))
+                            .await?;
                         Ok(())
                     })
                     .usage("add <내용>")
                     .check(Check::has_param()),
                 )
                 .subcommand(Command::new("list", |ctx| async move {
-                    let todos: Vec<String> =
-                        ctx.kv().get_async("todos").await?.unwrap_or_default();
+                    let todos: Vec<String> = ctx.room_kv().get_or_default_async("todos").await?;
                     let body = if todos.is_empty() {
                         "비어 있습니다.".into()
                     } else {
@@ -67,15 +86,11 @@ async fn main() -> Result<()> {
                     Ok(())
                 })),
         )
-        .with_help_aliases(["help", "도움말"])
-        .on_error(|err| async move {
-            if let Error::InvalidInput(msg) = err.error.as_ref()
-                && let Some(chat) = &err.chat
-            {
-                let _ = chat.reply(msg.clone()).await;
-            }
+        .daily_at_kst("morning", 9, 0, |app| async move {
+            app.send_text(123456789, "좋은 아침입니다!").await?;
             Ok(())
-        });
+        })
+        .with_help_aliases(["help", "도움말"]);
 
     bot.validate()?;
     bot.run().await
@@ -183,8 +198,9 @@ iris-rs schema --live --table db1.chat_logs
 
 ---
 
-## AI Documentation
+## Documentation & Guides
 
+- **[docs/guide.html](./docs/guide.html)** — Standalone offline interactive Korean user guide (with AI Prompt Builder, CLI tabs, architecture diagram, and instant search).
 - **[AGENTS.md](./AGENTS.md)** — Repository guide and best practices for coding agents.
 - **[llms.txt](./llms.txt)** — Compact, copy-pasteable SDK & CLI cheatsheet (also printed via `iris-rs llms`).
 - **[docs/kakao_db_schema.md](./docs/kakao_db_schema.md)** — Verified KakaoTalk Android 26.10.1 & Iris DB schema reference, ATTACH topology, auto-decryption rules, and SQL recipes (also via `iris-rs schema` and `ctx.db()`).

@@ -259,12 +259,12 @@ This is a KakaoTalk bot built with **`iris-rs`** (a Discord-inspired async Rust 
 ## How to Develop Features
 1. Need the full `iris-rs` SDK & CLI cheatsheet? Run `iris-rs llms` (or `iris-rs schema` / `iris-rs schema --live` for KakaoTalk 26.10+ DB structure & SQL auto-decryption rules).
 2. Handlers are simple `async fn(ctx: ChatContext) -> Result<()>`. `ChatContext` is `Clone + Send + Sync + 'static`.
-3. Use `Client::builder(url)?.prefix("!")`, composable `Router::named("...")`, `Command::new(...)`, `Command::group(...)` for subcommands, `ctx.args()` for quote-aware typed argument parsing, `Check::*` for pre-conditions, `Middleware::*` for cross-cutting concerns, and `ctx.ask(...)` / `ctx.wait_for_*` for multi-turn interactions.
-4. **Input errors (`Error::InvalidInput`)**: `ctx.require_param()?` and `args.require::<T>("name")?` return `Error::InvalidInput(msg)`. The default `on_error` handler replies `msg` directly to the room while logging all other errors.
+3. Use `Client::builder(url)?.prefix("!")`, `.reply_on_invalid_input(true)`, composable `Router::named("...")`, `Command::new(...)`, `Command::group(...)` for subcommands, `ctx.args()` for quote-aware typed argument parsing, `Check::*` for pre-conditions, `Middleware::*` (including `Middleware::dedup(...)`), and `ctx.ask(...)` / `ctx.ask_parsed` / `ctx.confirm` / `ctx.ask_choice` / `ctx.wait_for_*` for multi-turn interactions.
+4. **Input errors (`Error::InvalidInput`)**: `ctx.require_param()?` and `args.require::<T>("name")?` return `Error::InvalidInput(msg)`. Enabling `.reply_on_invalid_input(true)` automatically replies `msg` directly to the room while `.on_error(...)` logs errors.
 5. **Startup validation & AI introspection**: Keep `bot.validate()?` in startup and tests to catch duplicate triggers, alias collisions, or invalid schedules. Run `cargo run -- --validate` to verify configuration offline and `cargo run -- --manifest` (backed by `bot.manifest_json()`) to inspect all registered commands, guards, and jobs as JSON.
-6. **Non-blocking KV & shared state**: Prefer async SQLite KV helpers (`ctx.kv().get_async(...)`, `ctx.kv().put_async(...)`, `ctx.kv().delete_async(...)`, `ctx.kv().is_admin_async(...)`) inside async handlers so SQLite I/O never blocks Tokio workers. Share external clients/config across handlers with `.with_state(my_state)` + `ctx.state::<MyState>()?`.
-7. **KakaoTalk DB queries**: Prefer `ctx.db()` (`recent_logs`, `room_info`, `room_threads`, `open_chat_members`, `room_message_stats`) and `ctx.api().get_user(id)` / `ctx.api().search(...)` (note: KakaoTalk 26.10+ removed `db2.friends` and moved friends to SQLCipher). If writing raw SQL via `ctx.api().query(...)`, always include `user_id, v` for `db1.chat_logs` and `enc` for `db2.open_chat_member` so Iris auto-decrypts them.
-8. **Always verify offline with `cargo test`!** Use `iris_rs::testing::{{TestApp, TestMessage}}` (`TestMessage::new(...).from(...).in_room(...).as_reply_to(...)`) to test replies, guards, subcommands, and KV state without an Android device. For multi-turn `ctx.ask(...)` flows, launch the first command concurrently via `let handle = app.spawn(TestMessage::new("!quiz"));`, wait for the prompt via `app.wait_for_replies(1, timeout).await`, then send the user's answer!
+6. **Non-blocking KV & shared state**: Prefer async SQLite KV helpers (`ctx.room_kv()`, `ctx.user_kv()`, `update_async`, `try_update_async`, `get_async`, `put_async`, `is_admin_async`) inside async handlers so SQLite I/O never blocks Tokio workers. Share external clients/config across handlers with `.with_state(my_state)` + `ctx.state::<MyState>()?`, or attach KakaoLink via `.with_kakaolink_from_kv()` + `ctx.reply_kakaolink(...)`.
+7. **KakaoTalk DB queries**: Prefer `ctx.db()` (`recent_logs`, `logs_by_user`, `logs_since`, `thread_logs`, `room_info`, `room_threads`, `open_chat_members_for_room`, `log_meta`, `room_message_stats`) and `ctx.api().get_user(id)` / `ctx.api().search(...)` (note: KakaoTalk 26.10+ removed `db2.friends` and moved friends to SQLCipher). If writing raw SQL via `ctx.api().query(...)`, always include `user_id, v` for `db1.chat_logs` and `enc` for `db2.open_chat_member` so Iris auto-decrypts them.
+8. **Always verify offline with `cargo test`!** Use `iris_rs::testing::{{TestApp, TestMessage}}` (`TestMessage::new(...).from(...).in_room(...).as_reply_to(src_id)`, `app.take_errors()`, `app.recorded_kakaolinks()`, `app.trigger_ready()`, `app.run_job(...)`) to test replies, guards, subcommands, and KV state without an Android device. For multi-turn `ctx.ask(...)` flows, launch the first command concurrently via `let handle = app.spawn(TestMessage::new("!quiz"));`, wait for the prompt via `app.wait_for_replies(1, timeout).await`, then send the user's answer!
 
 ## Commands
 - Test offline: `cargo test`
@@ -280,51 +280,11 @@ const MODULAR_LIB_RS: &str = r#"pub mod bot;
 pub mod routers;
 "#;
 
-const DOTENV_HELPER_RS: &str = r#"fn read_dotenv(key: &str) -> Option<String> {
-    let content = std::fs::read_to_string(".env").ok()?;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let trimmed = trimmed
-            .strip_prefix("export")
-            .filter(|rest| rest.starts_with(char::is_whitespace))
-            .map(str::trim_start)
-            .unwrap_or(trimmed);
-        let Some((k, raw_val)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if k.trim() != key {
-            continue;
-        }
-        let val = raw_val.trim();
-        let parsed = if let Some(rest) = val.strip_prefix('"') {
-            rest.split('"').next().unwrap_or("").to_owned()
-        } else if let Some(rest) = val.strip_prefix('\'') {
-            rest.split('\'').next().unwrap_or("").to_owned()
-        } else {
-            let bytes = val.as_bytes();
-            let end = bytes
-                .iter()
-                .enumerate()
-                .find(|&(i, &b)| b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
-                .map(|(i, _)| i)
-                .unwrap_or(val.len());
-            val[..end].trim().to_owned()
-        };
-        if !parsed.is_empty() {
-            return Some(parsed);
-        }
-    }
-    None
-}
-
-fn env_or_dotenv(key: &str) -> Option<String> {
+const DOTENV_HELPER_RS: &str = r#"fn env_or_dotenv(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| read_dotenv(key))
+        .or_else(|| iris_rs::read_dotenv_key(key))
 }"#;
 
 fn render_modular_main_rs(crate_ident: &str) -> String {
@@ -384,17 +344,12 @@ use crate::routers;
 pub fn build_bot(iris_url: &str) -> Result<Client> {
     Ok(Client::builder(iris_url)?
         .prefix("!")
+        .reply_on_invalid_input(true)
         .middleware(Middleware::logger())
         .check(Check::is_not_banned())
         .merge(routers::all())
         .with_help_aliases(["help", "도움말"])
         .on_error(|err| async move {
-            if let Error::InvalidInput(msg) = err.error.as_ref()
-                && let Some(chat) = &err.chat
-            {
-                let _ = chat.reply(msg.clone()).await;
-                return Ok(());
-            }
             tracing::error!(
                 event = %err.event,
                 handler = %err.handler,
@@ -479,6 +434,7 @@ const MINIMAL_MAIN_RS: &str = r#"use iris_rs::prelude::*;
 fn build_bot(iris_url: &str) -> Result<Client> {
     Ok(Client::builder(iris_url)?
         .prefix("!")
+        .reply_on_invalid_input(true)
         .middleware(Middleware::logger())
         .check(Check::is_not_banned())
         .on_command("hi", |ctx| async move {
@@ -488,12 +444,6 @@ fn build_bot(iris_url: &str) -> Result<Client> {
         })
         .with_help_aliases(["help", "도움말"])
         .on_error(|err| async move {
-            if let Error::InvalidInput(msg) = err.error.as_ref()
-                && let Some(chat) = &err.chat
-            {
-                let _ = chat.reply(msg.clone()).await;
-                return Ok(());
-            }
             tracing::error!(
                 event = %err.event,
                 handler = %err.handler,
@@ -504,51 +454,11 @@ fn build_bot(iris_url: &str) -> Result<Client> {
         }))
 }
 
-fn read_dotenv(key: &str) -> Option<String> {
-    let content = std::fs::read_to_string(".env").ok()?;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let trimmed = trimmed
-            .strip_prefix("export")
-            .filter(|rest| rest.starts_with(char::is_whitespace))
-            .map(str::trim_start)
-            .unwrap_or(trimmed);
-        let Some((k, raw_val)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if k.trim() != key {
-            continue;
-        }
-        let val = raw_val.trim();
-        let parsed = if let Some(rest) = val.strip_prefix('"') {
-            rest.split('"').next().unwrap_or("").to_owned()
-        } else if let Some(rest) = val.strip_prefix('\'') {
-            rest.split('\'').next().unwrap_or("").to_owned()
-        } else {
-            let bytes = val.as_bytes();
-            let end = bytes
-                .iter()
-                .enumerate()
-                .find(|&(i, &b)| b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
-                .map(|(i, _)| i)
-                .unwrap_or(val.len());
-            val[..end].trim().to_owned()
-        };
-        if !parsed.is_empty() {
-            return Some(parsed);
-        }
-    }
-    None
-}
-
 fn env_or_dotenv(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| read_dotenv(key))
+        .or_else(|| iris_rs::read_dotenv_key(key))
 }
 
 #[tokio::main]
