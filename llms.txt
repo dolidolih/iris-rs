@@ -5,6 +5,31 @@ Its API mirrors modern Discord bot frameworks (`serenity` / `poise` / `axum`): `
 
 ---
 
+## 0. Zero-to-Bot Environment Bootstrap (`iris-rs setup` & `iris-rs iris`)
+
+If the user has NOT set up Redroid / KakaoTalk / Iris yet (on Linux Ubuntu, Arch `linux-zen`, Debian/Fedora, or Windows WSL2), **never guess OS commands blindly**. Drive setup via the resumable state machine:
+
+```bash
+iris-rs --json setup status
+```
+
+Follow `next_step` and respect its `checkpoint`:
+- **`AUTO`**: Execute the listed command(s), then re-run `iris-rs --json setup status`.
+- **`REBOOT`**: Show the OS-specific kernel/WSL commands (`iris-rs setup guide --os auto`), pause, and ask the user to reboot (Arch `linux-zen`) or run `wsl --shutdown` (Windows WSL2). Resume with `iris-rs --json setup status` afterward.
+- **`HUMAN`**: Show the GUI instructions (Aurora Store → install latest KakaoTalk → sign in → **send at least 1 message** e.g. in "나와의 채팅" so `KakaoTalk.db` & `bot_id` initialize), pause for user confirmation, then verify with `iris-rs iris check-kakao`.
+- **`DONE`**: Iris is live with `bot_id_resolved == true`; proceed to `iris-rs init` + `cargo test` + `iris-rs service`.
+
+End-to-end bootstrap sequence (also replaces `dolidolih/Iris`'s `iris_control` / `iris_control.ps1` cross-platform):
+1. Host Binder & Docker: `iris-rs setup guide --os <ubuntu|arch|debian|fedora|wsl2>` (on Linux with module/binderfs: `iris-rs setup binder [--dry-run]`).
+2. Redroid Android 14 container (`redroid/redroid:14.0.0-latest`, `SM-T970`/`Samsung`, loopback bind `127.0.0.1` by default): `iris-rs setup redroid [--dry-run]`.
+3. ADB + Aurora Store: `iris-rs iris connect 127.0.0.1:5555` → `iris-rs setup aurora --launch` → `[HUMAN]` `scrcpy -s 127.0.0.1:5555` (install latest KakaoTalk, log in, send 1 message) → `iris-rs iris check-kakao`.
+4. Iris Android Server: `iris-rs iris install` (GitHub Release download + pure-Rust MD5 verify + `adb push`) → `iris-rs iris start` → `iris-rs doctor`.
+5. Bot project & service: `iris-rs init my-bot --template modular` → `cargo test` → `iris-rs service create --user-service --enable`.
+
+Full OS-by-OS playbook: `docs/setup_guide.md` (or `iris-rs setup guide --os all`).
+
+---
+
 ## 1. Crate Import & Core Pattern
 
 ```rust
@@ -315,6 +340,10 @@ All commands honor `--url <IRIS_URL>` (`IRIS_URL` / `.env`), `--db <PATH>` (`IRI
 - `iris-rs admin add|del|list`, `iris-rs ban add|del|list [user_id]`, `iris-rs kv get|put [--string]|del|list|search|search-key|search-json` (lists support true JSONL)
 - `iris-rs init [dir] [--template modular|minimal] [--iris-url <url>] [--iris-rs-path <path> | --iris-rs-version <ver>] [--force]` (scaffolded binary supports `--validate` and `--manifest`)
 - `iris-rs service create [--endpoint <url>] [--name <svc>] [--user <user>] [--binary <bin>] [--env-file <.env>] [--working-dir <dir>] [--user-service] [--no-endpoint-arg] [--enable] [--dry-run]` (supports `--json` and non-root `--user-service`) | `start|stop|restart|status [name] [--user-service]`
+- `iris-rs setup status [--device <serial>] [--container-name redroid]` — Resumable 7-stage host/Redroid/KakaoTalk/Iris diagnostic returning `next_step` (`AUTO`/`REBOOT`/`HUMAN`/`DONE`)
+- `iris-rs setup guide [--os auto|all|ubuntu|arch|debian|fedora|wsl2]` — Print OS-specific Binder/Docker/Redroid/Aurora/KakaoTalk/Iris setup guide (supports `--json`)
+- `iris-rs setup binder [--dry-run]` / `iris-rs setup redroid [--bind 127.0.0.1] [--adb-port 5555] [--iris-port 3000] [--dry-run]` / `iris-rs setup aurora [-s <serial>] [--launch] [--dry-run]`
+- `iris-rs iris devices|connect|install|start [--foreground]|stop|restart|status|check-kakao [-s <serial>]` — Cross-platform native Rust replacement for `iris_control` / `iris_control.ps1` (never blocks on interactive prompts)
 - `iris-rs schema [--live] [--table db1.chat_logs]` — Print KakaoTalk 26.10+ DB schema cheatsheet (supports `--json`) or introspect live DB tables/columns
 - `iris-rs llms` — Print this reference (supports `--json`)
 

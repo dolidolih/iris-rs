@@ -1052,9 +1052,102 @@
       </section>
 
       <!-- QUICKSTART -->
-      <section class="doc-section" id="quickstart" data-keywords="설치 빠른 시작 cargo init doctor cargo.toml features">
-        <h2><span class="sec-num">01</span> 빠른 시작 &amp; 설치</h2>
-        <p>Rust 최신 안정 버전(Edition 2024 지원)이 설치되어 있다면 3분 안에 첫 봇을 띄울 수 있습니다.</p>
+      <section class="doc-section" id="quickstart" data-keywords="설치 빠른 시작 cargo init doctor cargo.toml features redroid binder arch zen ubuntu wsl2 aurora iris_control setup">
+        <h2><span class="sec-num">01</span> 빠른 시작 &amp; 전체 환경 구축 (Redroid → Iris → 봇)</h2>
+        <p>
+          이미 Iris 서버가 있다면 바로 <strong>2단계</strong>로 넘어가면 되고, 빈 PC(Ubuntu · Arch · 기타 Linux · Windows WSL2)에서
+          처음부터 시작한다면 <code>iris-rs setup</code>과 <code>iris-rs iris</code>로 Redroid · Aurora Store · 카카오톡 · Iris까지
+          AI 에이전트가 상태 머신 방식으로 막힘없이 안내합니다.
+        </p>
+
+        <h3>0단계. 빈 PC에서 Redroid + 카카오톡 + Iris 원스톱 구축 (선택)</h3>
+        <div class="callout tip">
+          <div class="callout-title">🧭 AI 에이전트용 재개 가능 상태 머신 (<code>iris-rs --json setup status</code>)</div>
+          호스트 OS · 커널 <code>binder</code> · Docker · Redroid · ADB · 카카오톡(설치/로그인/첫 메시지) · Iris 상태를 1초 안에 진단하고
+          다음에 할 일(<code>next_step</code>)과 중단 지점(<code>AUTO</code> / <code>REBOOT</code> / <code>HUMAN</code> / <code>DONE</code>)을 알려줍니다.
+          재부팅이나 로그인 후에도 <code>iris-rs setup status</code>만 다시 실행하면 끊긴 지점부터 바로 이어갑니다.
+        </div>
+
+        <div class="tabs" data-tabs="setup-os">
+          <div class="tab-bar">
+            <button class="tab-btn active" type="button" data-tab="setup-ubuntu">Ubuntu 22/24</button>
+            <button class="tab-btn" type="button" data-tab="setup-arch">Arch (linux-zen)</button>
+            <button class="tab-btn" type="button" data-tab="setup-linux">Debian / Fedora</button>
+            <button class="tab-btn" type="button" data-tab="setup-wsl2">Windows (WSL2)</button>
+          </div>
+
+          <div class="tab-panel active" data-panel="setup-ubuntu">
+            <div class="code-wrap">
+              <div class="code-head"><span>Bash — Ubuntu 22.04 / 24.04 Binder + Docker + Redroid</span><button class="copy-btn" type="button">복사</button></div>
+              <pre><code class="lang-bash"># 1) 커널 binder 모듈 + adb + scrcpy 설치 (Docker 미설치 시 iris-rs setup guide --os ubuntu 참고)
+sudo apt-get update &amp;&amp; sudo apt-get install -y "linux-modules-extra-$(uname -r)" adb scrcpy
+
+# 2) binder_linux 로드 및 재부팅 후 유지(binder.service)
+iris-rs setup binder --dry-run
+iris-rs setup binder
+
+# 3) Redroid Android 14 컨테이너 실행 (SM-T970 태블릿 속성 + 안전한 127.0.0.1 바인딩)
+iris-rs setup redroid</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="setup-arch">
+            <div class="code-wrap">
+              <div class="code-head"><span>Bash — Arch / EndeavourOS / CachyOS (linux-zen 커널이 가장 간편)</span><button class="copy-btn" type="button">복사</button></div>
+              <pre><code class="lang-bash"># 1) binderfs가 기본 내장된 linux-zen + docker + adb + scrcpy 설치
+sudo pacman -Syu --needed linux-zen linux-zen-headers docker android-tools scrcpy
+sudo systemctl enable --now docker &amp;&amp; sudo usermod -aG docker "$USER"
+
+# 2) 부트로더(GRUB/systemd-boot/Limine) 갱신 후 [REBOOT] → linux-zen으로 부팅
+# 3) 재부팅 후 상태 확인 및 Redroid 실행
+iris-rs setup status
+iris-rs setup redroid</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="setup-linux">
+            <div class="code-wrap">
+              <div class="code-head"><span>Bash — Debian / Fedora / 기타 Linux 배포판</span><button class="copy-btn" type="button">복사</button></div>
+              <pre><code class="lang-bash"># 현재 커널 Binder 지원 여부 자동 진단 및 배포판 맞춤 가이드 출력
+iris-rs setup status
+iris-rs setup guide --os auto
+
+# 커널 지원 확인 후 Binder 활성화 및 Redroid 실행
+iris-rs setup binder
+iris-rs setup redroid</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="setup-wsl2">
+            <div class="code-wrap">
+              <div class="code-head"><span>Bash — Windows WSL2 커스텀 커널(Binder 활성화) + Redroid</span><button class="copy-btn" type="button">복사</button></div>
+              <pre><code class="lang-bash"># 전체 WSL2 커널 빌드 절차 확인 (microsoft/WSL2-Linux-Kernel + CONFIG_ANDROID_BINDER_IPC=y)
+iris-rs setup guide --os wsl2
+
+# %USERPROFILE%\.wslconfig 에 bzImage 지정 후 PowerShell에서 `wsl --shutdown` [REBOOT]
+# WSL2 재진입 후 Binder 확인 및 Redroid 실행
+iris-rs setup status
+iris-rs setup redroid</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>Bash — Aurora Store → 최신 카카오톡 설치/로그인/첫 메시지 → Iris 설치 &amp; 실행</span><button class="copy-btn" type="button">복사</button></div>
+          <pre><code class="lang-bash"># 1) Redroid ADB 연결 및 공식 Aurora Store APK 설치·실행
+iris-rs iris connect 127.0.0.1:5555
+iris-rs setup aurora --launch
+
+# 2) [HUMAN] scrcpy로 화면을 열어 Aurora Store(익명 로그인) → 최신 카카오톡 설치 → 로그인
+#    ★ 중요: 로그인 후 '나와의 채팅' 등에 메시지를 최소 1회 전송해야 bot_id와 KakaoTalk.db가 초기화됩니다!
+scrcpy -s 127.0.0.1:5555
+
+# 3) 카카오톡 DB/발송 기록 검증 → Iris 설치(MD5 검증) &amp; 실행 → 최종 헬스체크
+iris-rs iris check-kakao
+iris-rs iris install
+iris-rs iris start
+iris-rs --url 127.0.0.1:3000 doctor</code></pre>
+        </div>
 
         <h3>1단계. CLI 설치 및 Iris 서버 연결 진단</h3>
         <div class="code-wrap">
@@ -1818,22 +1911,29 @@ iris-rs --format jsonl kv list</code></pre>
 
           <div class="tab-panel" data-panel="cli-ops">
             <div class="code-wrap">
-              <div class="code-head"><span>Bash — 서버 진단, 설정, 데몬 제어, 스캐폴드, systemd</span><button class="copy-btn" type="button">복사</button></div>
-              <pre><code class="lang-bash"># 서버 건강 진단 (정상 시 exit 0, /config 또는 WS 실패 시 exit 1)
-iris-rs --json doctor
+              <div class="code-head"><span>Bash — 환경 구축(setup), Iris 제어(iris), 진단, 설정, 스캐폴드, systemd</span><button class="copy-btn" type="button">복사</button></div>
+              <pre><code class="lang-bash"># 빈 PC 환경 진단 &amp; OS별 가이드 (Ubuntu / Arch linux-zen / Debian / Fedora / WSL2)
+iris-rs --json setup status
+iris-rs setup guide --os arch
+iris-rs setup redroid --dry-run
+iris-rs setup aurora --launch
 
-# Iris 서버 설정 조회 및 변경
+# 크로스플랫폼 Iris ADB 생명주기 제어 (iris_control / iris_control.ps1 대체)
+iris-rs iris devices
+iris-rs iris connect 127.0.0.1:5555
+iris-rs iris check-kakao
+iris-rs iris install
+iris-rs iris start     # 실시간 로그: iris-rs iris start --foreground
+iris-rs iris status    # stop / restart 지원
+
+# 서버 건강 진단, 설정, 데몬 제어, 스캐폴드, systemd 유저 서비스
+iris-rs --json doctor
 iris-rs config get
 iris-rs config set botname "MyRustBot"
-iris-rs config set extension true
-
-# Iris 안드로이드 데몬 제어 & 오래된 로그 정리 (--yes 필수)
 iris-rs daemon restart
 iris-rs purge-logs --days 30 --yes
-
-# 새 봇 프로젝트 생성 & systemd 유닛 드라이런 확인 & AI 핸드북 출력
 iris-rs init my-bot --template modular
-iris-rs --json service create --dry-run --name my-bot --user botuser --endpoint 127.0.0.1:3000
+iris-rs --json service create --dry-run --user-service --name my-bot --endpoint 127.0.0.1:3000
 iris-rs llms</code></pre>
             </div>
           </div>

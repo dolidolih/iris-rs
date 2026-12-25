@@ -23,7 +23,7 @@ For a dense single-file API & CLI cheatsheet, read [llms.txt](./llms.txt) (or ru
 - `src/kv.rs` — `KvStore` & `NamespacedKv` (SQLite `kv_pairs`, 100% compatible with `irispy-client`'s `iris.db`, plus atomic `update`/`try_update` and non-blocking `*_async` wrappers).
 - `src/kakaolink/` — Async KakaoLink v4.0 client (`IrisLink`, `KakaoLink`) with `receiver_id` disambiguation & offline mock support.
 - `src/testing.rs` — `MockIrisServer` (real local HTTP + WS + KakaoLink + KakaoDb SQL mock) & `TestApp` deterministic runner (`send`, `dispatch`, `spawn`, `wait_for_replies`, `send_webhook`, `take_errors`, `recorded_kakaolinks`).
-- `src/cli/` — `iris-rs` ad-hoc CLI (`src/cli/mod.rs`), systemd service helper (`src/cli/service.rs`, supports `--user-service`), and `init` scaffolder (`src/cli/scaffold.rs`).
+- `src/cli/` — `iris-rs` ad-hoc CLI (`src/cli/mod.rs`), resumable host/Redroid/Aurora/KakaoTalk bootstrapper (`src/cli/setup.rs`, `docs/setup_guide.md`), native cross-platform `iris_control` replacement over ADB (`src/cli/iris_ctl.rs`), systemd service helper (`src/cli/service.rs`, supports `--user-service`), and `init` scaffolder (`src/cli/scaffold.rs`).
 
 ## Verification Commands
 ```bash

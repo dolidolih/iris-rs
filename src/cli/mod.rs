@@ -5,10 +5,12 @@
 //! - Auto-loads `.env` (`IRIS_URL`, `IRIS_DB`)
 //! - Ad-hoc `send` (with stdin & `--room-name`), live `listen` (with JSONL & `--exec`),
 //!   `rooms`, `user`, `history`, `msg`, `search`, `query`, `decrypt`, `kakaolink`,
-//!   `config`, `doctor`, `daemon`, `purge-logs`, `admin`, `ban`, `kv`, `init`, `service`, `llms`, `schema`.
+//!   `config`, `doctor`, `daemon`, `purge-logs`, `admin`, `ban`, `kv`, `init`, `service`, `setup`, `iris`, `llms`, `schema`.
 
+pub mod iris_ctl;
 pub mod scaffold;
 pub mod service;
+pub mod setup;
 
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -218,6 +220,18 @@ pub enum Commands {
     Service {
         #[command(subcommand)]
         action: ServiceCmd,
+    },
+
+    /// Bootstrap a full Redroid + Aurora Store + KakaoTalk + Iris host (Linux/Arch/Ubuntu/WSL2).
+    Setup {
+        #[command(subcommand)]
+        action: setup::SetupCmd,
+    },
+
+    /// Native cross-platform Iris Android lifecycle control over ADB (replaces iris_control / iris_control.ps1).
+    Iris {
+        #[command(subcommand)]
+        action: iris_ctl::IrisCmd,
     },
 
     /// Print the compact AI/LLM developer & CLI handbook (llms.txt) to stdout.
@@ -1086,6 +1100,9 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 service::handle_action("status", name, user_service, fmt, quiet)
             }
         },
+
+        Commands::Setup { action } => setup::handle_setup_cmd(action, &url, fmt, quiet).await,
+        Commands::Iris { action } => iris_ctl::handle_iris_cmd(action, &url, fmt, quiet).await,
     }
 }
 
@@ -2238,7 +2255,7 @@ pub(crate) fn print_json(val: &Value, fmt: OutputFormat) {
     }
 }
 
-fn emit_cli_warning(fmt: OutputFormat, msg: &str) {
+pub(crate) fn emit_cli_warning(fmt: OutputFormat, msg: &str) {
     match fmt {
         OutputFormat::Text => eprintln!("warning: {msg}"),
         _ => eprintln!("{}", json!({ "warning": msg })),
@@ -2384,6 +2401,38 @@ EMPTY_COMMENT=# only comment
             Commands::Listen(l) => assert_eq!(l.room_id, Some(2001)),
             _ => panic!("expected Listen"),
         }
+
+        // `setup` & `iris` subcommands parse cleanly
+        assert!(Cli::try_parse_from(["iris-rs", "--json", "setup", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["iris-rs", "setup", "guide", "--os", "arch"]).is_ok());
+        assert!(Cli::try_parse_from(["iris-rs", "setup", "guide", "--os", "wsl2"]).is_ok());
+        assert!(Cli::try_parse_from(["iris-rs", "setup", "binder", "--dry-run"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "iris-rs",
+                "setup",
+                "redroid",
+                "--dry-run",
+                "--bind",
+                "127.0.0.1",
+                "--adb-port",
+                "5555",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["iris-rs", "setup", "aurora", "--launch", "--dry-run"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["iris-rs", "iris", "devices"]).is_ok());
+        assert!(Cli::try_parse_from(["iris-rs", "iris", "connect", "127.0.0.1:5555"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["iris-rs", "iris", "install", "--version", "v0.36.0"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["iris-rs", "iris", "start", "--foreground"]).is_ok());
+        assert!(Cli::try_parse_from(["iris-rs", "iris", "stop"]).is_ok());
+        assert!(Cli::try_parse_from(["iris-rs", "iris", "restart"]).is_ok());
+        assert!(Cli::try_parse_from(["iris-rs", "iris", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["iris-rs", "iris", "check-kakao"]).is_ok());
     }
 
     #[cfg(feature = "kakaolink")]

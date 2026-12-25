@@ -58,6 +58,9 @@ pub mod testing;
 /// Embedded compact AI/LLM documentation (`llms.txt`).
 pub const LLMS_TXT: &str = include_str!("../llms.txt");
 
+/// Embedded end-to-end host/Redroid/KakaoTalk/Iris setup playbook (`docs/setup_guide.md`).
+pub const SETUP_GUIDE_MD: &str = include_str!("../docs/setup_guide.md");
+
 pub use api::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_HTTP_TIMEOUT, DEFAULT_MAX_DOWNLOAD_BYTES,
     DEFAULT_MAX_GET_RETRIES, IrisApi, MediaInput, MediaKind, RoomMessagesQuery, SearchRequest,

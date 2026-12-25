@@ -16,6 +16,7 @@ include = [
     "examples/**",
     "tests/**",
     "docs/kakao_db_schema.md",
+    "docs/setup_guide.md",
     "llms.txt",
     "AGENTS.md",
     "README.md",

@@ -445,5 +445,76 @@ async fn test_cli_adhoc_commands_against_mock_server() -> Result<()> {
     let bad_err: Value = serde_json::from_slice(&bad_parse.stderr)?;
     assert!(bad_err["error"].is_string());
 
+    // 17. `iris-rs setup` (status, guide, redroid --dry-run, aurora --dry-run) end-to-end
+    let setup_ready = Command::new(bin_path())
+        .args(["--url", &url, "--json", "setup", "status"])
+        .output()
+        .await?;
+    assert!(
+        setup_ready.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&setup_ready.stderr)
+    );
+    let st_val: Value = serde_json::from_slice(&setup_ready.stdout)?;
+    assert_eq!(st_val["iris"]["http_reachable"], true);
+    assert_eq!(st_val["iris"]["bot_id_resolved"], true);
+    assert_eq!(st_val["next_step"]["step"], "ready");
+    assert_eq!(st_val["next_step"]["checkpoint"], "DONE");
+
+    let guide_arch = Command::new(bin_path())
+        .args(["--json", "setup", "guide", "--os", "arch"])
+        .output()
+        .await?;
+    assert!(guide_arch.status.success());
+    let guide_arch_val: Value = serde_json::from_slice(&guide_arch.stdout)?;
+    let arch_md = guide_arch_val["content"].as_str().unwrap_or("");
+    assert!(arch_md.contains("linux-zen"));
+    assert!(arch_md.contains("Aurora Store"));
+    assert!(arch_md.contains("iris-rs iris install"));
+
+    let guide_wsl = Command::new(bin_path())
+        .args(["--json", "setup", "guide", "--os", "wsl2"])
+        .output()
+        .await?;
+    assert!(guide_wsl.status.success());
+    let guide_wsl_val: Value = serde_json::from_slice(&guide_wsl.stdout)?;
+    assert!(
+        guide_wsl_val["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("CONFIG_ANDROID_BINDER_IPC=y")
+    );
+
+    let redroid_dry = Command::new(bin_path())
+        .args(["--json", "setup", "redroid", "--dry-run"])
+        .output()
+        .await?;
+    assert!(redroid_dry.status.success());
+    let red_val: Value = serde_json::from_slice(&redroid_dry.stdout)?;
+    assert_eq!(red_val["dry_run"], true);
+    assert_eq!(red_val["image"], "redroid/redroid:14.0.0-latest");
+    let red_cmd = red_val["command"].as_str().unwrap_or("");
+    assert!(red_cmd.contains("127.0.0.1:5555:5555"));
+    assert!(red_cmd.contains("ro.product.model=SM-T970"));
+    assert!(red_cmd.contains("ro.product.brand=Samsung"));
+
+    let aurora_dry = Command::new(bin_path())
+        .args([
+            "--json",
+            "setup",
+            "aurora",
+            "--apk-url",
+            "https://example.invalid/aurora.apk",
+            "--launch",
+            "--dry-run",
+        ])
+        .output()
+        .await?;
+    assert!(aurora_dry.status.success());
+    let aur_val: Value = serde_json::from_slice(&aurora_dry.stdout)?;
+    assert_eq!(aur_val["dry_run"], true);
+    assert_eq!(aur_val["launch"], true);
+    assert_eq!(aur_val["apk_url"], "https://example.invalid/aurora.apk");
+
     Ok(())
 }
