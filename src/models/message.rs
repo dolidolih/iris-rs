@@ -78,16 +78,18 @@ impl Message {
         }
     }
 
-    /// If the message is truncated (>= 3900 chars) and has `attachment["path"]`,
-    /// download the full UTF-8 message body from KakaoTalk's CDN.
+    /// If this is a truncated text message (`base_type == 1`, >= 3900 chars) with a safe
+    /// relative `attachment["path"]`, download the full UTF-8 message body from KakaoTalk's CDN.
     pub(crate) async fn maybe_fetch_long_message(&mut self, api: &IrisApi) {
-        if self.msg.chars().count() < 3900 {
+        if self.base_type() != 1 || self.msg.chars().count() < 3900 {
             return;
         }
         let Some(path) = self.attachment.get("path").and_then(Value::as_str) else {
             return;
         };
-        if path.is_empty() {
+        let path = path.trim();
+        if !is_safe_long_msg_path(path) {
+            tracing::warn!(path, "ignoring invalid long-message CDN path");
             return;
         }
         let url = format!("{KAKAO_LONG_MSG_CDN}{path}");
@@ -168,6 +170,29 @@ impl Message {
         }
     }
 
+    /// Extract unique mentioned user IDs from `attachment.mentions` (preserving first-seen order).
+    pub fn mentioned_user_ids(&self) -> Vec<i64> {
+        let Some(arr) = self.attachment.get("mentions").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        for item in arr {
+            let uid = if let Some(obj) = item.as_object() {
+                obj.get("user_id")
+                    .or_else(|| obj.get("userId"))
+                    .and_then(json_as_i64)
+            } else {
+                json_as_i64(item)
+            };
+            if let Some(id) = uid
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
     /// Split `param` by ASCII/Unicode whitespace into argument tokens.
     pub fn args(&self) -> Vec<&str> {
         self.param
@@ -210,8 +235,11 @@ impl ChatImage {
         Ok(cached.as_slice())
     }
 
-    /// Download a single image by index.
+    /// Download a single image by index (reusing `bytes_cache` if [`ChatImage::download_all`] ran).
     pub async fn download(&self, index: usize) -> Result<Option<Bytes>> {
+        if let Some(cached) = self.bytes_cache.get() {
+            return Ok(cached.get(index).cloned());
+        }
         let Some(url) = self.urls.get(index) else {
             return Ok(None);
         };
@@ -229,6 +257,16 @@ impl ChatImage {
         }
         Ok(decoded)
     }
+}
+
+fn is_safe_long_msg_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.starts_with('\\')
+        && !path.contains("://")
+        && !path.contains('?')
+        && !path.contains('#')
+        && !path.split(['/', '\\']).any(|seg| seg == "..")
 }
 
 fn split_command_param(msg: &str) -> (String, Option<String>) {
@@ -285,4 +323,63 @@ fn extract_photo_urls(base_type: i32, attachment: &Value) -> Vec<String> {
         }
     }
     urls
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::testing::MockIrisServer;
+
+    #[test]
+    fn test_mentioned_user_ids_and_long_msg_path_sanitization() {
+        let api = IrisApi::from_url("127.0.0.1:3000").unwrap();
+        let msg = Message::from_raw_parts(
+            1,
+            1,
+            "@Alice @Bob hello".into(),
+            json!({
+                "mentions": [
+                    {"user_id": 1001, "at": [1]},
+                    {"user_id": "2002", "at": [2]},
+                    {"user_id": 1001, "at": [3]}
+                ]
+            })
+            .to_string(),
+            json!({"origin": "MSG"}),
+            None,
+            api,
+        );
+        assert_eq!(msg.mentioned_user_ids(), vec![1001, 2002]);
+
+        assert!(is_safe_long_msg_path("abc/def/123.txt"));
+        assert!(!is_safe_long_msg_path(""));
+        assert!(!is_safe_long_msg_path("/etc/passwd"));
+        assert!(!is_safe_long_msg_path("../secret"));
+        assert!(!is_safe_long_msg_path("a/../b"));
+        assert!(!is_safe_long_msg_path("https://evil.example/x"));
+        assert!(!is_safe_long_msg_path("a/b?foo=bar"));
+    }
+
+    #[tokio::test]
+    async fn test_chat_image_download_reuses_bytes_cache() -> Result<()> {
+        let server = MockIrisServer::start().await?;
+        let api = IrisApi::new(server.endpoint().clone()).with_max_get_retries(0);
+        let url1 = format!("{}/blob/16", server.endpoint().http_base());
+        let url2 = format!("{}/blob/32", server.endpoint().http_base());
+        let img = ChatImage::new(vec![url1, url2], api);
+
+        let all = img.download_all().await?;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].len(), 16);
+        assert_eq!(all[1].len(), 32);
+
+        // Even if server now returns 503 on GETs, `download(index)` reuses cached bytes!
+        server.fail_next_gets(5);
+        assert_eq!(img.download(0).await?.map(|b| b.len()), Some(16));
+        assert_eq!(img.download(1).await?.map(|b| b.len()), Some(32));
+        assert_eq!(img.download(2).await?, None);
+        Ok(())
+    }
 }

@@ -79,6 +79,14 @@ pub enum Error {
     #[error("{0}")]
     Message(String),
 
+    /// Error annotated with additional context while preserving the underlying error source.
+    #[error("{context}: {source}")]
+    Context {
+        context: String,
+        #[source]
+        source: Box<Error>,
+    },
+
     /// Wrapped external error.
     #[error("{0}")]
     External(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -92,7 +100,19 @@ impl Error {
 
     /// Wrap any `std::error::Error + Send + Sync + 'static`.
     pub fn other(err: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self::External(Box::new(err))
+        let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(err);
+        match boxed.downcast::<Self>() {
+            Ok(inner) => *inner,
+            Err(other) => Self::External(other),
+        }
+    }
+
+    /// Attach additional context to this error while preserving [`std::error::Error::source`].
+    pub fn with_context(self, context: impl fmt::Display) -> Self {
+        Self::Context {
+            context: context.to_string(),
+            source: Box::new(self),
+        }
     }
 }
 
@@ -126,7 +146,7 @@ where
     }
 
     fn with_context<C: fmt::Display>(self, ctx: impl FnOnce() -> C) -> Result<T> {
-        self.map_err(|e| Error::Message(format!("{}: {e}", ctx())))
+        self.map_err(|e| Error::other(e).with_context(ctx()))
     }
 }
 
@@ -136,4 +156,41 @@ macro_rules! bail {
     ($($arg:tt)*) => {
         return ::std::result::Result::Err($crate::Error::msg(::std::format!($($arg)*)))
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as StdError;
+
+    use super::*;
+
+    #[test]
+    fn test_with_context_preserves_error_source() {
+        let api_res: Result<()> = Err(Error::Api {
+            status: 404,
+            message: "not found".into(),
+        });
+        let wrapped = api_res.with_context(|| "fetching chat").unwrap_err();
+        assert_eq!(
+            wrapped.to_string(),
+            "fetching chat: Iris API error (status 404): not found"
+        );
+        match &wrapped {
+            Error::Context { context, source } => {
+                assert_eq!(context, "fetching chat");
+                assert!(matches!(**source, Error::Api { status: 404, .. }));
+            }
+            other => panic!("expected Error::Context, got {other:?}"),
+        }
+        let src = wrapped.source().expect("source must be preserved");
+        assert!(src.to_string().contains("status 404"));
+
+        let io_res: std::result::Result<(), std::io::Error> = Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        let wrapped_io = io_res.with_context(|| "opening file").unwrap_err();
+        assert!(wrapped_io.to_string().contains("opening file"));
+        assert!(wrapped_io.source().is_some());
+    }
 }

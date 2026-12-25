@@ -28,6 +28,7 @@ struct TokenSpan {
     value: String,
     start: usize,
     end: usize,
+    quoted: bool,
 }
 
 impl Args {
@@ -87,33 +88,48 @@ impl Args {
     }
 
     /// Consume and parse the next token into any `FromStr` type (`i64`, `u32`, `f64`, `bool`, etc.).
+    ///
+    /// Does not advance the cursor if parsing fails, allowing callers to probe optional typed arguments.
     #[allow(clippy::should_implement_trait)]
     pub fn next<T>(&mut self) -> Result<Option<T>>
     where
         T: FromStr,
         T::Err: std::fmt::Display,
     {
-        let Some(tok) = self.next_str() else {
+        let Some(tok) = self.tokens.get(self.cursor) else {
             return Ok(None);
         };
-        let parsed = tok.parse::<T>().map_err(|e| {
-            Error::InvalidInput(format!("인자 '{tok}'을(를) 파싱할 수 없습니다: {e}"))
+        let parsed = tok.value.parse::<T>().map_err(|e| {
+            Error::InvalidInput(format!(
+                "인자 '{}'을(를) 파싱할 수 없습니다: {e}",
+                tok.value
+            ))
         })?;
+        self.cursor += 1;
         Ok(Some(parsed))
     }
 
     /// Consume and parse a required typed argument, failing with [`Error::InvalidInput`] if absent or invalid.
+    ///
+    /// Does not advance the cursor if parsing fails.
     pub fn require<T>(&mut self, name: &str) -> Result<T>
     where
         T: FromStr,
         T::Err: std::fmt::Display,
     {
-        let tok = self.require_str(name)?;
-        tok.parse::<T>().map_err(|e| {
+        let Some(tok) = self.tokens.get(self.cursor) else {
+            return Err(Error::InvalidInput(format!(
+                "필수 인자 `<{name}>`가 누락되었습니다."
+            )));
+        };
+        let parsed = tok.value.parse::<T>().map_err(|e| {
             Error::InvalidInput(format!(
-                "인자 `<{name}>`의 값 '{tok}'이(가) 올바르지 않습니다: {e}"
+                "인자 `<{name}>`의 값 '{}'이(가) 올바르지 않습니다: {e}",
+                tok.value
             ))
-        })
+        })?;
+        self.cursor += 1;
+        Ok(parsed)
     }
 
     /// Return the remaining unconsumed portion of the input string (trimmed),
@@ -136,10 +152,12 @@ impl Args {
     }
 
     /// Check for and remove a boolean flag (e.g. `"--all"` or `"-v"`) anywhere in remaining tokens.
+    ///
+    /// Quoted literal tokens (such as `"--all"`) are never treated as flags.
     pub fn take_flag(&mut self, flag: &str) -> bool {
         if let Some(rel_idx) = self.tokens[self.cursor..]
             .iter()
-            .position(|t| t.value == flag)
+            .position(|t| !t.quoted && t.value == flag)
         {
             self.remove_token_range(self.cursor + rel_idx, 1);
             true
@@ -149,20 +167,49 @@ impl Args {
     }
 
     /// Extract and remove a `--key value` or `--key=value` option anywhere in remaining tokens.
+    ///
+    /// Quoted literal tokens (such as `"--key"` or `"--key=value"`) are never treated as options.
     pub fn take_option(&mut self, name: &str) -> Option<String> {
+        let (abs, count, val) = self.find_option(name)?;
+        self.remove_token_range(abs, count);
+        Some(val)
+    }
+
+    /// Extract, remove, and parse a `--key value` or `--key=value` option into `T`.
+    ///
+    /// Returns `Ok(None)` if absent, or `Err(Error::InvalidInput)` if present but unparseable
+    /// (without removing the option on parse failure).
+    pub fn take_option_as<T>(&mut self, name: &str) -> Result<Option<T>>
+    where
+        T: FromStr,
+        T::Err: std::fmt::Display,
+    {
+        let Some((abs, count, raw)) = self.find_option(name) else {
+            return Ok(None);
+        };
+        let parsed = raw.parse::<T>().map_err(|e| {
+            Error::InvalidInput(format!(
+                "옵션 `{name}`의 값 '{raw}'이(가) 올바르지 않습니다: {e}"
+            ))
+        })?;
+        self.remove_token_range(abs, count);
+        Ok(Some(parsed))
+    }
+
+    fn find_option(&self, name: &str) -> Option<(usize, usize, String)> {
         let eq_prefix = format!("{name}=");
         let slice = &self.tokens[self.cursor..];
         for (rel_idx, tok) in slice.iter().enumerate() {
+            if tok.quoted {
+                continue;
+            }
             if let Some(val) = tok.value.strip_prefix(&eq_prefix) {
-                let owned = val.to_owned();
-                self.remove_token_range(self.cursor + rel_idx, 1);
-                return Some(owned);
+                return Some((self.cursor + rel_idx, 1, val.to_owned()));
             }
             if tok.value == name && rel_idx + 1 < slice.len() {
                 let abs = self.cursor + rel_idx;
                 let val = self.tokens[abs + 1].value.clone();
-                self.remove_token_range(abs, 2);
-                return Some(val);
+                return Some((abs, 2, val));
             }
         }
         None
@@ -225,12 +272,18 @@ fn tokenize(input: &str) -> Vec<TokenSpan> {
 
         let start = i;
         let mut val = String::new();
+        let mut quoted = false;
+        let mut prev_char: Option<char> = None;
         while i < len {
             let ch = input[i..].chars().next().unwrap();
             if ch.is_whitespace() {
                 break;
             }
-            if ch == '"' || ch == '\'' {
+            let can_open_quote = i == start || prev_char == Some('=');
+            if (ch == '"' || ch == '\'') && can_open_quote {
+                if i == start {
+                    quoted = true;
+                }
                 let quote = ch;
                 i += 1;
                 while i < len {
@@ -248,9 +301,11 @@ fn tokenize(input: &str) -> Vec<TokenSpan> {
                         i += qch.len_utf8();
                     }
                 }
+                prev_char = None;
             } else {
                 val.push(ch);
                 i += ch.len_utf8();
+                prev_char = Some(ch);
             }
         }
 
@@ -258,8 +313,47 @@ fn tokenize(input: &str) -> Vec<TokenSpan> {
             value: val,
             start,
             end: i,
+            quoted,
         });
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apostrophes_quoted_flags_cursor_rollback_and_take_option_as() {
+        // Apostrophes inside words must NOT open quote mode.
+        let mut a = Args::parse("don't forget Alice's report --urgent");
+        assert!(a.take_flag("--urgent"));
+        assert_eq!(a.to_vec(), vec!["don't", "forget", "Alice's", "report"]);
+        assert_eq!(a.rest(), "don't forget Alice's report");
+
+        // Quoted literals like `"--all"` or `"--limit=5"` must NOT be stripped as flags/options.
+        let mut q = Args::parse(r#""--all" "--limit=5" --limit=10 echo"#);
+        assert!(!q.take_flag("--all"));
+        assert_eq!(q.take_option_as::<u32>("--limit").unwrap(), Some(10));
+        assert_eq!(q.next_str().as_deref(), Some("--all"));
+        assert_eq!(q.next_str().as_deref(), Some("--limit=5"));
+        assert_eq!(q.next_str().as_deref(), Some("echo"));
+
+        // `next::<T>()` must NOT advance cursor on parse error.
+        let mut probe = Args::parse("hello 42");
+        assert!(probe.next::<u32>().is_err());
+        assert_eq!(probe.peek(), Some("hello"));
+        assert_eq!(probe.next_str().as_deref(), Some("hello"));
+        assert_eq!(probe.next::<u32>().unwrap(), Some(42));
+
+        // `take_option_as` returns InvalidInput on bad value without removing the option.
+        let mut bad = Args::parse("--count=abc rest");
+        assert!(matches!(
+            bad.take_option_as::<u32>("--count"),
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(bad.take_option("--count").as_deref(), Some("abc"));
+        assert_eq!(bad.rest(), "rest");
+    }
 }

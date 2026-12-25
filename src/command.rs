@@ -186,14 +186,17 @@ impl Command {
             if (!has_prefixes || name_has_prefix || self.allow_no_prefix) && eq(name, token) {
                 return true;
             }
-            // Prefix-stripped match (handles `.prefix("!")` + `Command::new("ping", ...)`)
-            for prefix in prefixes {
-                if !prefix.is_empty()
-                    && !name.starts_with(prefix.as_str())
-                    && let Some(rest) = token.strip_prefix(prefix.as_str())
-                    && eq(name, rest)
-                {
-                    return true;
+            // Prefix-stripped match (handles `.prefix("!")` + `Command::new("ping", ...)`);
+            // skip if the name already starts with ANY configured prefix so `.prefixes(["!", "/"])`
+            // + `Command::new("!ping")` never matches `"/!ping"`.
+            if !name_has_prefix {
+                for prefix in prefixes {
+                    if !prefix.is_empty()
+                        && let Some(rest) = token.strip_prefix(prefix.as_str())
+                        && eq(name, rest)
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -214,9 +217,11 @@ impl Command {
             if !has_prefixes || name_has_prefix || self.allow_no_prefix {
                 out.push(name.to_owned());
             }
-            for prefix in prefixes {
-                if !prefix.is_empty() && !name.starts_with(prefix.as_str()) {
-                    out.push(format!("{prefix}{name}"));
+            if !name_has_prefix {
+                for prefix in prefixes {
+                    if !prefix.is_empty() {
+                        out.push(format!("{prefix}{name}"));
+                    }
                 }
             }
         }
@@ -255,10 +260,19 @@ impl Command {
         lines.join("\n")
     }
 
-    pub(crate) fn to_info(&self, group: Option<&str>, default_prefix: Option<&str>) -> CommandInfo {
-        let format_name = |raw: &str| match default_prefix {
-            Some(p) if !p.is_empty() && !raw.starts_with(p) => format!("{p}{raw}"),
-            _ => raw.to_owned(),
+    pub(crate) fn to_info(&self, group: Option<&str>, prefixes: &[String]) -> CommandInfo {
+        let default_prefix = prefixes.iter().find(|p| !p.is_empty()).map(String::as_str);
+        let format_name = |raw: &str| {
+            let already_prefixed = prefixes
+                .iter()
+                .any(|p| !p.is_empty() && raw.starts_with(p.as_str()));
+            if already_prefixed {
+                raw.to_owned()
+            } else if let Some(p) = default_prefix {
+                format!("{p}{raw}")
+            } else {
+                raw.to_owned()
+            }
         };
         let display_name = format_name(&self.name);
         let usage = self.usage.clone().or_else(|| {

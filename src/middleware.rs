@@ -16,7 +16,7 @@
 //! ```
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::error::Result;
 use crate::guard::BoxFuture;
@@ -27,6 +27,7 @@ pub struct Next {
     middlewares: Arc<[Middleware]>,
     index: usize,
     inner: Arc<dyn Fn(ChatContext) -> BoxFuture<'static, Result<()>> + Send + Sync>,
+    failed_middleware: Option<Arc<Mutex<Option<String>>>>,
 }
 
 impl Next {
@@ -39,14 +40,33 @@ impl Next {
             middlewares,
             index: 0,
             inner: Arc::new(move |ctx| Box::pin(inner(ctx))),
+            failed_middleware: None,
         }
+    }
+
+    pub(crate) fn with_error_tracker(
+        mut self,
+        failed_middleware: Arc<Mutex<Option<String>>>,
+    ) -> Self {
+        self.failed_middleware = Some(failed_middleware);
+        self
     }
 
     /// Invoke the next middleware in the chain (or the target handler if at the end).
     pub async fn run(mut self, ctx: ChatContext) -> Result<()> {
         if let Some(mw) = self.middlewares.get(self.index).cloned() {
             self.index += 1;
-            (mw.func)(ctx, self).await
+            let mw_name = mw.name.clone();
+            let tracker = self.failed_middleware.clone();
+            let res = (mw.func)(ctx, self).await;
+            if res.is_err()
+                && let Some(slot) = tracker
+                && let Ok(mut guard) = slot.lock()
+                && guard.is_none()
+            {
+                *guard = Some(mw_name);
+            }
+            res
         } else {
             (self.inner)(ctx).await
         }

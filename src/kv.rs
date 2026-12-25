@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -81,7 +81,7 @@ impl KvStore {
     /// Ensure standard `admin` and `ban` list keys exist in the store atomically.
     pub fn ensure_defaults(&self) -> Result<()> {
         let conn = self.lock()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT OR IGNORE INTO kv_pairs (key, value) VALUES ('admin', '[]')",
             [],
@@ -94,12 +94,50 @@ impl KvStore {
         Ok(())
     }
 
+    /// Create a key-prefixed [`NamespacedKv`] view over this store (e.g. `kv.namespace("todo:")`).
+    pub fn namespace(&self, prefix: impl Into<String>) -> NamespacedKv {
+        NamespacedKv {
+            store: self.clone(),
+            prefix: prefix.into(),
+        }
+    }
+
     /// Retrieve and deserialize a JSON value by key. Returns `Ok(None)` if absent.
     pub fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         let Some(val) = self.get_raw(key)? else {
             return Ok(None);
         };
         Ok(Some(serde_json::from_value(val)?))
+    }
+
+    /// Retrieve and deserialize a JSON value by key, returning `T::default()` if absent.
+    pub fn get_or_default<T: DeserializeOwned + Default>(&self, key: &str) -> Result<T> {
+        Ok(self.get(key)?.unwrap_or_default())
+    }
+
+    /// Atomically read-modify-write a JSON value under `key` inside a `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Starts from `T::default()` if `key` is absent, applies `f`, persists the result, and
+    /// returns the updated value. Automatically rolls back if any step or commit fails.
+    pub fn update<T, F>(&self, key: &str, f: F) -> Result<T>
+    where
+        T: Serialize + DeserializeOwned + Default,
+        F: FnOnce(&mut T),
+    {
+        let conn = self.lock()?;
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let mut value: T = match Self::get_raw_with_conn(&tx, key)? {
+            Some(raw) => serde_json::from_value(raw)?,
+            None => T::default(),
+        };
+        f(&mut value);
+        let json_str = serde_json::to_string(&value)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO kv_pairs (key, value) VALUES (?1, ?2)",
+            params![key, json_str],
+        )?;
+        tx.commit()?;
+        Ok(value)
     }
 
     /// Retrieve the raw [`serde_json::Value`] for a key.
@@ -319,6 +357,25 @@ impl KvStore {
         self.run_blocking(move |kv| kv.get(&key)).await
     }
 
+    /// Async non-blocking variant of [`KvStore::get_or_default`].
+    pub async fn get_or_default_async<T>(&self, key: impl Into<String>) -> Result<T>
+    where
+        T: DeserializeOwned + Default + Send + 'static,
+    {
+        let key = key.into();
+        self.run_blocking(move |kv| kv.get_or_default(&key)).await
+    }
+
+    /// Async non-blocking variant of [`KvStore::update`].
+    pub async fn update_async<T, F>(&self, key: impl Into<String>, f: F) -> Result<T>
+    where
+        T: Serialize + DeserializeOwned + Default + Send + 'static,
+        F: FnOnce(&mut T) + Send + 'static,
+    {
+        let key = key.into();
+        self.run_blocking(move |kv| kv.update(&key, f)).await
+    }
+
     /// Async non-blocking variant of [`KvStore::put`].
     pub async fn put_async<T>(&self, key: impl Into<String>, value: &T) -> Result<()>
     where
@@ -341,6 +398,35 @@ impl KvStore {
     pub async fn delete_async(&self, key: impl Into<String>) -> Result<bool> {
         let key = key.into();
         self.run_blocking(move |kv| kv.delete(&key)).await
+    }
+
+    /// Async non-blocking variant of [`KvStore::list_keys`].
+    pub async fn list_keys_async(&self) -> Result<Vec<String>> {
+        self.run_blocking(|kv| kv.list_keys()).await
+    }
+
+    /// Async non-blocking variant of [`KvStore::search`].
+    pub async fn search_async(&self, query: impl Into<String>) -> Result<Vec<KvEntry>> {
+        let query = query.into();
+        self.run_blocking(move |kv| kv.search(&query)).await
+    }
+
+    /// Async non-blocking variant of [`KvStore::search_key`].
+    pub async fn search_key_async(&self, query: impl Into<String>) -> Result<Vec<KvEntry>> {
+        let query = query.into();
+        self.run_blocking(move |kv| kv.search_key(&query)).await
+    }
+
+    /// Async non-blocking variant of [`KvStore::search_json`].
+    pub async fn search_json_async(
+        &self,
+        dot_path: impl Into<String>,
+        query: impl Into<String>,
+    ) -> Result<Vec<KvEntry>> {
+        let dot_path = dot_path.into();
+        let query = query.into();
+        self.run_blocking(move |kv| kv.search_json(&dot_path, &query))
+            .await
     }
 
     /// Async non-blocking variant of [`KvStore::admins`].
@@ -397,59 +483,170 @@ impl KvStore {
 
     fn add_to_id_list(&self, key: &str, user_id: i64) -> Result<bool> {
         let conn = self.lock()?;
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let res = (|| -> Result<bool> {
-            let mut list = Self::get_id_list_with_conn(&conn, key)?;
-            if list.contains(&user_id) {
-                return Ok(false);
-            }
-            list.push(user_id);
-            let json_str = serde_json::to_string(&list)?;
-            conn.execute(
-                "INSERT OR REPLACE INTO kv_pairs (key, value) VALUES (?1, ?2)",
-                params![key, json_str],
-            )?;
-            Ok(true)
-        })();
-        match res {
-            Ok(changed) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(changed)
-            }
-            Err(err) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(err)
-            }
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let mut list = Self::get_id_list_with_conn(&tx, key)?;
+        if list.contains(&user_id) {
+            tx.commit()?;
+            return Ok(false);
         }
+        list.push(user_id);
+        let json_str = serde_json::to_string(&list)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO kv_pairs (key, value) VALUES (?1, ?2)",
+            params![key, json_str],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     fn remove_from_id_list(&self, key: &str, user_id: i64) -> Result<bool> {
         let conn = self.lock()?;
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let res = (|| -> Result<bool> {
-            let mut list = Self::get_id_list_with_conn(&conn, key)?;
-            let before = list.len();
-            list.retain(|&id| id != user_id);
-            if list.len() == before {
-                return Ok(false);
-            }
-            let json_str = serde_json::to_string(&list)?;
-            conn.execute(
-                "INSERT OR REPLACE INTO kv_pairs (key, value) VALUES (?1, ?2)",
-                params![key, json_str],
-            )?;
-            Ok(true)
-        })();
-        match res {
-            Ok(changed) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(changed)
-            }
-            Err(err) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(err)
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let mut list = Self::get_id_list_with_conn(&tx, key)?;
+        let before = list.len();
+        list.retain(|&id| id != user_id);
+        if list.len() == before {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let json_str = serde_json::to_string(&list)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO kv_pairs (key, value) VALUES (?1, ?2)",
+            params![key, json_str],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn list_keys_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let pattern = format!("{}%", escape_like(prefix));
+        let mut stmt = conn
+            .prepare(r"SELECT key FROM kv_pairs WHERE key LIKE ?1 ESCAPE '\' ORDER BY key ASC")?;
+        let rows = stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?;
+        let mut keys = Vec::new();
+        for k in rows {
+            let full = k?;
+            if let Some(stripped) = full.strip_prefix(prefix) {
+                keys.push(stripped.to_owned());
             }
         }
+        Ok(keys)
+    }
+}
+
+/// Key-prefixed view over a [`KvStore`] scoping all reads, writes, atomic updates, and listings
+/// under a shared namespace prefix (e.g. `"room:2001:"`, `"user:1001:"`, `"todo:"`).
+#[derive(Debug, Clone)]
+pub struct NamespacedKv {
+    store: KvStore,
+    prefix: String,
+}
+
+impl NamespacedKv {
+    /// Namespace prefix applied to every key.
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Underlying [`KvStore`].
+    pub fn store(&self) -> &KvStore {
+        &self.store
+    }
+
+    /// Full prefixed key written to SQLite.
+    pub fn full_key(&self, key: &str) -> String {
+        format!("{}{key}", self.prefix)
+    }
+
+    /// Create a nested sub-namespace under this namespace.
+    pub fn namespace(&self, sub_prefix: impl AsRef<str>) -> Self {
+        Self {
+            store: self.store.clone(),
+            prefix: format!("{}{}", self.prefix, sub_prefix.as_ref()),
+        }
+    }
+
+    /// Retrieve and deserialize a namespaced key.
+    pub fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        self.store.get(&self.full_key(key))
+    }
+
+    /// Retrieve the raw [`serde_json::Value`] for a namespaced key.
+    pub fn get_raw(&self, key: &str) -> Result<Option<Value>> {
+        self.store.get_raw(&self.full_key(key))
+    }
+
+    /// Retrieve a namespaced key or return `T::default()` if absent.
+    pub fn get_or_default<T: DeserializeOwned + Default>(&self, key: &str) -> Result<T> {
+        self.store.get_or_default(&self.full_key(key))
+    }
+
+    /// Serialize and store `value` under the namespaced key.
+    pub fn put<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        self.store.put(&self.full_key(key), value)
+    }
+
+    /// Delete a namespaced key. Returns `true` if a row was removed.
+    pub fn delete(&self, key: &str) -> Result<bool> {
+        self.store.delete(&self.full_key(key))
+    }
+
+    /// Atomically read-modify-write a namespaced key inside a `BEGIN IMMEDIATE` transaction.
+    pub fn update<T, F>(&self, key: &str, f: F) -> Result<T>
+    where
+        T: Serialize + DeserializeOwned + Default,
+        F: FnOnce(&mut T),
+    {
+        self.store.update(&self.full_key(key), f)
+    }
+
+    /// List all keys within this namespace (with the namespace prefix stripped, in sorted order).
+    pub fn list_keys(&self) -> Result<Vec<String>> {
+        self.store.list_keys_with_prefix(&self.prefix)
+    }
+
+    /// Async non-blocking variant of [`NamespacedKv::get`].
+    pub async fn get_async<T>(&self, key: &str) -> Result<Option<T>>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        self.store.get_async(self.full_key(key)).await
+    }
+
+    /// Async non-blocking variant of [`NamespacedKv::get_or_default`].
+    pub async fn get_or_default_async<T>(&self, key: &str) -> Result<T>
+    where
+        T: DeserializeOwned + Default + Send + 'static,
+    {
+        self.store.get_or_default_async(self.full_key(key)).await
+    }
+
+    /// Async non-blocking variant of [`NamespacedKv::put`].
+    pub async fn put_async<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        self.store.put_async(self.full_key(key), value).await
+    }
+
+    /// Async non-blocking variant of [`NamespacedKv::delete`].
+    pub async fn delete_async(&self, key: &str) -> Result<bool> {
+        self.store.delete_async(self.full_key(key)).await
+    }
+
+    /// Async non-blocking variant of [`NamespacedKv::update`].
+    pub async fn update_async<T, F>(&self, key: &str, f: F) -> Result<T>
+    where
+        T: Serialize + DeserializeOwned + Default + Send + 'static,
+        F: FnOnce(&mut T) + Send + 'static,
+    {
+        self.store.update_async(self.full_key(key), f).await
+    }
+
+    /// Async non-blocking variant of [`NamespacedKv::list_keys`].
+    pub async fn list_keys_async(&self) -> Result<Vec<String>> {
+        let prefix = self.prefix.clone();
+        self.store
+            .run_blocking(move |kv| kv.list_keys_with_prefix(&prefix))
+            .await
     }
 }
 
@@ -465,4 +662,58 @@ fn escape_like(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_kv_update_defaults_async_search_and_namespaced() -> Result<()> {
+        let kv = KvStore::in_memory()?;
+
+        // get_or_default & atomic update
+        assert_eq!(kv.get_or_default::<u64>("counter")?, 0);
+        let v1: u64 = kv.update("counter", |n| *n += 1)?;
+        assert_eq!(v1, 1);
+
+        // Concurrent update_async must never lose updates
+        let mut handles = Vec::new();
+        for _ in 0..25 {
+            let kv_c = kv.clone();
+            handles.push(tokio::spawn(async move {
+                kv_c.update_async::<u64, _>("counter", |n| *n += 1).await
+            }));
+        }
+        for h in handles {
+            h.await.unwrap()?;
+        }
+        assert_eq!(kv.get_or_default_async::<u64>("counter").await?, 26);
+
+        // Async list/search helpers
+        kv.put_async("item:alpha", &serde_json::json!({"tag": "rust"}))
+            .await?;
+        kv.put_async("item:beta", &serde_json::json!({"tag": "async"}))
+            .await?;
+        let keys = kv.list_keys_async().await?;
+        assert!(keys.contains(&"item:alpha".to_string()));
+        assert_eq!(kv.search_async("rust").await?.len(), 1);
+        assert_eq!(kv.search_key_async("item:").await?.len(), 2);
+        assert_eq!(kv.search_json_async("tag", "async").await?.len(), 1);
+
+        // NamespacedKv isolation + nested namespaces + list_keys stripping
+        let room_kv = kv.namespace("room:2001:");
+        room_kv.put("welcome", &"hi")?;
+        room_kv.update::<Vec<String>, _>("todos", |v| v.push("milk".into()))?;
+        let nested = room_kv.namespace("sub:");
+        nested.put_async("k", &42u32).await?;
+        assert_eq!(room_kv.get::<String>("welcome")?.as_deref(), Some("hi"));
+        assert_eq!(room_kv.list_keys()?, vec!["sub:k", "todos", "welcome"]);
+        assert_eq!(nested.list_keys_async().await?, vec!["k"]);
+        assert_eq!(nested.get_async::<u32>("k").await?, Some(42));
+        assert!(nested.delete_async("k").await?);
+        assert!(nested.list_keys()?.is_empty());
+
+        Ok(())
+    }
 }

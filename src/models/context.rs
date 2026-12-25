@@ -5,13 +5,14 @@
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
 
 use crate::api::{
     ApiResponse, DeletedRecovery, IrisApi, MediaInput, QueryRow, Reaction, json_as_i32, json_as_i64,
@@ -19,7 +20,7 @@ use crate::api::{
 use crate::args::Args;
 use crate::error::{Error, Result};
 use crate::fmt::{Reply, read_more};
-use crate::kv::KvStore;
+use crate::kv::{KvStore, NamespacedKv};
 use crate::models::{EventKind, Message, RawIrisEvent, Room, User};
 
 /// Thread-safe type map holding user-registered shared bot state (`bot.with_state(...)`).
@@ -144,6 +145,120 @@ impl ExclusiveWaiters {
     }
 }
 
+/// Per-dispatch concurrency semaphore permit slot shared across an event handler's contexts.
+///
+/// Releasing the permit while parked inside `ctx.ask*` / `ctx.wait_for_*` guarantees that
+/// interactive prompts never deadlock `max_concurrency` (even at `.max_concurrency(1)`).
+#[derive(Debug, Clone)]
+pub(crate) struct ConcurrencyPermitSlot {
+    sem: Arc<Semaphore>,
+    permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+    parked: Arc<AtomicUsize>,
+    finished: Arc<AtomicBool>,
+}
+
+pub(crate) struct FinishPermitGuard {
+    slot: ConcurrencyPermitSlot,
+}
+
+impl Drop for FinishPermitGuard {
+    fn drop(&mut self) {
+        self.slot.finished.store(true, Ordering::Release);
+        let _ = self
+            .slot
+            .permit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+}
+
+pub(crate) struct ParkedPermitGuard {
+    slot: Option<ConcurrencyPermitSlot>,
+    active: bool,
+}
+
+impl ParkedPermitGuard {
+    pub async fn resume(mut self, shutdown_rx: &mut watch::Receiver<bool>) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        let prev = slot.parked.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 && !slot.finished.load(Ordering::Acquire) && !*shutdown_rx.borrow() {
+            let acquired = tokio::select! {
+                biased;
+                _ = wait_for_shutdown(shutdown_rx) => None,
+                res = slot.sem.clone().acquire_owned() => res.ok(),
+            };
+            if let Some(p) = acquired
+                && slot.parked.load(Ordering::Acquire) == 0
+                && !slot.finished.load(Ordering::Acquire)
+            {
+                let mut guard = slot.permit.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    *guard = Some(p);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ParkedPermitGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            if let Some(ref slot) = self.slot {
+                slot.parked.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+impl ConcurrencyPermitSlot {
+    pub fn new(sem: Arc<Semaphore>, permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            sem,
+            permit: Arc::new(Mutex::new(Some(permit))),
+            parked: Arc::new(AtomicUsize::new(0)),
+            finished: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn finish_guard(&self) -> FinishPermitGuard {
+        FinishPermitGuard { slot: self.clone() }
+    }
+
+    pub fn park(&self) -> ParkedPermitGuard {
+        self.parked.fetch_add(1, Ordering::AcqRel);
+        // Drop the concurrency permit while parked so incoming replies can be processed.
+        let _ = self.permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+        ParkedPermitGuard {
+            slot: Some(self.clone()),
+            active: true,
+        }
+    }
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    loop {
+        if rx.changed().await.is_err() {
+            // Sender dropped without signaling shutdown (e.g. standalone TestApp dispatch);
+            // wait indefinitely so callers do not spuriously cancel.
+            std::future::pending::<()>().await;
+        }
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
 /// Shared application context passed to scheduled/background tasks, `on_ready` hooks,
 /// and embedded inside [`ChatContext`].
 #[derive(Debug, Clone)]
@@ -157,6 +272,8 @@ pub struct AppContext {
     exclusive_waiters: ExclusiveWaiters,
     auto_fetch_long_message: bool,
     allow_self_commands: bool,
+    permit_slot: Option<ConcurrencyPermitSlot>,
+    shutdown_rx: watch::Receiver<bool>,
 }
 
 impl AppContext {
@@ -171,6 +288,8 @@ impl AppContext {
         exclusive_waiters: ExclusiveWaiters,
         auto_fetch_long_message: bool,
         allow_self_commands: bool,
+        permit_slot: Option<ConcurrencyPermitSlot>,
+        shutdown_rx: watch::Receiver<bool>,
     ) -> Self {
         Self {
             api,
@@ -182,7 +301,29 @@ impl AppContext {
             exclusive_waiters,
             auto_fetch_long_message,
             allow_self_commands,
+            permit_slot,
+            shutdown_rx,
         }
+    }
+
+    pub(crate) fn park_concurrency_permit(&self) -> ParkedPermitGuard {
+        match &self.permit_slot {
+            Some(slot) => slot.park(),
+            None => ParkedPermitGuard {
+                slot: None,
+                active: false,
+            },
+        }
+    }
+
+    /// Returns `true` once graceful shutdown has been initiated for the running bot.
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown_rx.borrow()
+    }
+
+    /// Clone a watch receiver notified when the running bot initiates graceful shutdown.
+    pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+        self.shutdown_rx.clone()
     }
 
     /// Whether automatic CDN fetching of truncated long messages (>= 3900 chars) is enabled.
@@ -387,6 +528,16 @@ impl ChatContext {
         self.app.kv()
     }
 
+    /// Room-scoped [`NamespacedKv`] view (`"room:{room_id}:"`).
+    pub fn room_kv(&self) -> NamespacedKv {
+        self.kv().namespace(format!("room:{}:", self.room.id))
+    }
+
+    /// Sender-scoped [`NamespacedKv`] view (`"user:{sender_id}:"`).
+    pub fn user_kv(&self) -> NamespacedKv {
+        self.kv().namespace(format!("user:{}:", self.sender.id))
+    }
+
     /// Retrieve shared state previously registered via `Bot::with_state`.
     pub fn state<T: Send + Sync + 'static>(&self) -> Result<&T> {
         self.app.state::<T>()
@@ -458,9 +609,19 @@ impl ChatContext {
         self.kv().is_admin(self.sender.id)
     }
 
+    /// Async non-blocking variant of [`ChatContext::is_admin`].
+    pub async fn is_admin_async(&self) -> Result<bool> {
+        self.kv().is_admin_async(self.sender.id).await
+    }
+
     /// Returns `true` if the sender is in the `ban` list in `KvStore`.
     pub fn is_banned(&self) -> Result<bool> {
         self.kv().is_banned(self.sender.id)
+    }
+
+    /// Async non-blocking variant of [`ChatContext::is_banned`].
+    pub async fn is_banned_async(&self) -> Result<bool> {
+        self.kv().is_banned_async(self.sender.id).await
     }
 
     // ── Reply Helpers ──────────────────────────────────────────────────────────
@@ -482,6 +643,21 @@ impl ChatContext {
         body: impl AsRef<str>,
     ) -> Result<ApiResponse> {
         self.reply(read_more(summary, body)).await
+    }
+
+    /// Split long text into chunks of at most `max_chars` characters (preferring newline and
+    /// whitespace boundaries) and send each chunk sequentially to the current room.
+    pub async fn reply_chunks(
+        &self,
+        text: impl AsRef<str>,
+        max_chars: usize,
+    ) -> Result<Vec<ApiResponse>> {
+        let chunks = split_text_chunks(text.as_ref(), max_chars);
+        let mut responses = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            responses.push(self.reply(chunk).await?);
+        }
+        Ok(responses)
     }
 
     /// Reply with text to a specific room ID.
@@ -529,10 +705,11 @@ impl ChatContext {
 
     // ── Interactive Collectors (Discord `wait_for` / `serenity::collector` style) ──
 
-    /// Wait for the next incoming standard message matching `predicate` within `timeout`.
     /// Wait for the next incoming event of **any** [`EventKind`] matching `predicate` within `timeout`.
     ///
     /// Non-consuming: normal event/command handlers still receive the event.
+    /// Automatically releases the handler's concurrency permit while waiting and wakes
+    /// immediately on graceful shutdown.
     pub async fn wait_for_event<F>(
         &self,
         timeout: Duration,
@@ -541,23 +718,34 @@ impl ChatContext {
     where
         F: FnMut(&ChatContext) -> bool,
     {
+        let mut shutdown_rx = self.app.shutdown_receiver();
+        if *shutdown_rx.borrow() {
+            return None;
+        }
         let mut rx = self.app.subscribe_events();
+        let permit_guard = self.app.park_concurrency_permit();
         let deadline = tokio::time::Instant::now() + timeout;
-        loop {
+        let result = loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return None;
+                break None;
             }
-            match tokio::time::timeout(deadline - now, rx.recv()).await {
-                Ok(Ok(next_ctx)) => {
-                    if predicate(&next_ctx) {
-                        return Some(next_ctx);
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => break None,
+                recv = tokio::time::timeout(deadline - now, rx.recv()) => match recv {
+                    Ok(Ok(next_ctx)) => {
+                        if predicate(&next_ctx) {
+                            break Some(next_ctx);
+                        }
                     }
-                }
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return None,
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break None,
+                },
             }
-        }
+        };
+        permit_guard.resume(&mut shutdown_rx).await;
+        result
     }
 
     /// Wait for the next incoming message matching `predicate` within `timeout`.
@@ -607,28 +795,112 @@ impl ChatContext {
     /// Send `prompt` to the room, then wait up to `timeout` for the same sender's next message.
     ///
     /// Registers an exclusive waiter *before* sending `prompt` so fast replies are never missed,
-    /// and **consumes** the user's reply so normal command/trigger handlers do not double-reply.
+    /// **consumes** the user's reply so normal command/trigger handlers do not double-reply,
+    /// skips the bot's own prompt echo when `allow_self_commands` is enabled, releases the
+    /// handler's concurrency permit while waiting, and cancels cleanly on graceful shutdown.
     pub async fn ask(
         &self,
         prompt: impl Into<String>,
         timeout: Duration,
     ) -> Result<Option<ChatContext>> {
+        self.ask_with_filter(prompt, timeout, |_| true).await
+    }
+
+    /// Same as [`ChatContext::ask`], but only consumes and returns messages matching `predicate`.
+    pub async fn ask_with_filter<F>(
+        &self,
+        prompt: impl Into<String>,
+        timeout: Duration,
+        predicate: F,
+    ) -> Result<Option<ChatContext>>
+    where
+        F: Fn(&ChatContext) -> bool + Send + Sync + 'static,
+    {
+        let mut shutdown_rx = self.app.shutdown_receiver();
+        if *shutdown_rx.borrow() {
+            return Ok(None);
+        }
+
+        let prompt_text = prompt.into();
         let room_id = self.room.id;
         let sender_id = self.sender.id;
         let allow_self = self.app.allow_self_commands();
+        let skip_echo = if allow_self && self.is_from_bot() {
+            Some((prompt_text.clone(), AtomicBool::new(false)))
+        } else {
+            None
+        };
 
         let (_guard, rx) = self.app.register_exclusive_waiter(move |next_ctx| {
             let is_msg = next_ctx.event == EventKind::Message
                 || (allow_self && next_ctx.event == EventKind::SelfMessage);
-            is_msg && next_ctx.room.id == room_id && next_ctx.sender.id == sender_id
+            if !(is_msg && next_ctx.room.id == room_id && next_ctx.sender.id == sender_id) {
+                return false;
+            }
+            if let Some((ref echo_text, ref skipped)) = skip_echo
+                && next_ctx.event == EventKind::SelfMessage
+                && next_ctx.text() == echo_text.as_str()
+                && skipped
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return false;
+            }
+            predicate(next_ctx)
         });
 
-        self.reply(prompt).await?;
+        self.reply(prompt_text).await?;
 
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(reply_ctx)) => Ok(Some(reply_ctx)),
-            Ok(Err(_)) | Err(_) => Ok(None),
-        }
+        let permit_guard = self.app.park_concurrency_permit();
+        let result = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => Ok(None),
+            res = tokio::time::timeout(timeout, rx) => match res {
+                Ok(Ok(reply_ctx)) => Ok(Some(reply_ctx)),
+                Ok(Err(_)) | Err(_) => Ok(None),
+            },
+        };
+        permit_guard.resume(&mut shutdown_rx).await;
+        result
+    }
+
+    /// Send `prompt` and parse the user's trimmed reply into `T` via [`FromStr`].
+    ///
+    /// Returns `Ok(None)` on timeout/shutdown, `Ok(Some(val))` on valid input, or
+    /// `Err(Error::InvalidInput)` if the user's reply cannot be parsed as `T`.
+    pub async fn ask_parsed<T>(
+        &self,
+        prompt: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Option<T>>
+    where
+        T: FromStr,
+        T::Err: std::fmt::Display,
+    {
+        let Some(reply) = self.ask(prompt, timeout).await? else {
+            return Ok(None);
+        };
+        let raw = reply.text().trim();
+        let parsed = raw.parse::<T>().map_err(|e| {
+            Error::InvalidInput(format!("입력값 '{raw}'을(를) 파싱할 수 없습니다: {e}"))
+        })?;
+        Ok(Some(parsed))
+    }
+
+    /// Send a yes/no confirmation `prompt` and interpret Korean/English replies.
+    ///
+    /// - Affirmative (`Some(true)`): `네`, `예`, `응`, `ㅇ`, `ㅇㅇ`, `y`, `yes`, `ok`, `확인`
+    /// - Negative (`Some(false)`): `아니오`, `아니요`, `아니`, `ㄴ`, `ㄴㄴ`, `n`, `no`, `취소`
+    /// - Timeout, shutdown, or unrecognized reply: `None`
+    pub async fn confirm(
+        &self,
+        prompt: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Option<bool>> {
+        let Some(reply) = self.ask(prompt, timeout).await? else {
+            return Ok(None);
+        };
+        Ok(parse_confirm_reply(reply.text()))
     }
 
     // ── Conversation Navigation & Inspection ───────────────────────────────────
@@ -700,15 +972,18 @@ impl ChatContext {
         let max_depth = n.min(200);
         const SQL: &str = r#"
             WITH RECURSIVE ChatHistory AS (
-                SELECT *, 0 AS depth FROM db1.chat_logs WHERE id = ? AND chat_id = ?
+                SELECT *, 0 AS depth, ',' || CAST(id AS TEXT) || ',' AS visited
+                FROM db1.chat_logs
+                WHERE id = ? AND chat_id = ?
                 UNION ALL
-                SELECT c.*, h.depth + 1
+                SELECT c.*, h.depth + 1, h.visited || CAST(c.id AS TEXT) || ','
                 FROM db1.chat_logs c
                 JOIN ChatHistory h ON c.id = h.prev_id AND c.chat_id = h.chat_id
                 WHERE h.depth < ?
                   AND h.prev_id IS NOT NULL
                   AND h.prev_id != 0
                   AND c.id IS NOT NULL
+                  AND instr(h.visited, ',' || CAST(c.id AS TEXT) || ',') = 0
             )
             SELECT * FROM ChatHistory WHERE depth = ? LIMIT 1;
         "#;
@@ -758,9 +1033,11 @@ impl ChatContext {
         let max_depth = n.min(200);
         const SQL: &str = r#"
             WITH RECURSIVE ChatHistory AS (
-                SELECT *, 0 AS depth FROM db1.chat_logs WHERE id = ? AND chat_id = ?
+                SELECT *, 0 AS depth, ',' || CAST(id AS TEXT) || ',' AS visited
+                FROM db1.chat_logs
+                WHERE id = ? AND chat_id = ?
                 UNION ALL
-                SELECT c.*, h.depth + 1
+                SELECT c.*, h.depth + 1, h.visited || CAST(c.id AS TEXT) || ','
                 FROM db1.chat_logs c
                 JOIN ChatHistory h ON c.prev_id = h.id AND c.chat_id = h.chat_id
                 WHERE h.depth < ?
@@ -768,6 +1045,7 @@ impl ChatContext {
                   AND c.prev_id != 0
                   AND h.id IS NOT NULL
                   AND c.id IS NOT NULL
+                  AND instr(h.visited, ',' || CAST(c.id AS TEXT) || ',') = 0
             )
             SELECT * FROM ChatHistory WHERE depth = ? LIMIT 1;
         "#;
@@ -810,6 +1088,9 @@ impl ChatContext {
 
         let mut map = serde_json::Map::new();
         for (k, v) in row {
+            if k == "depth" || k == "visited" {
+                continue;
+            }
             map.insert(k, v.map(Value::String).unwrap_or(Value::Null));
         }
         let msg = map
@@ -832,6 +1113,27 @@ impl ChatContext {
     async fn lookup_user_name(&self, user_id: i64) -> Option<String> {
         if let Ok(Some(name)) = self.api().get_user_name(user_id).await
             && !name.is_empty()
+        {
+            return Some(name);
+        }
+
+        // For the bot's own messages in OpenChat rooms, check db2.open_profile.
+        if self.bot_id() == Some(user_id)
+            && let Ok(rows) = self
+                .api()
+                .query(
+                    "SELECT T2.nickname \
+                     FROM db1.chat_rooms AS T1 \
+                     JOIN db2.open_profile AS T2 ON T1.link_id = T2.link_id \
+                     WHERE T1.id = ? LIMIT 1",
+                    vec![json!(self.room.id)],
+                )
+                .await
+            && let Some(name) = rows
+                .first()
+                .and_then(|r| r.get("nickname"))
+                .and_then(|v| v.clone())
+                .filter(|s| !s.is_empty())
         {
             return Some(name);
         }
@@ -869,6 +1171,72 @@ impl ChatContext {
     }
 }
 
+fn parse_confirm_reply(text: &str) -> Option<bool> {
+    let normalized = text.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "네" | "예" | "응" | "ㅇ" | "ㅇㅇ" | "y" | "yes" | "ok" | "확인" => Some(true),
+        "아니오" | "아니요" | "아니" | "ㄴ" | "ㄴㄴ" | "n" | "no" | "취소" => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let max_chars = max_chars.max(1);
+    let mut chunks = Vec::new();
+    let mut remaining = text;
+
+    while !remaining.is_empty() {
+        let mut char_iter = remaining.char_indices();
+        let limit_byte = match char_iter.nth(max_chars) {
+            Some((byte_idx, _)) => byte_idx,
+            None => {
+                chunks.push(remaining.to_owned());
+                break;
+            }
+        };
+
+        let window = &remaining[..limit_byte];
+        let rest = &remaining[limit_byte..];
+
+        if let Some(after_nl) = rest.strip_prefix('\n') {
+            chunks.push(window.strip_suffix('\r').unwrap_or(window).to_owned());
+            remaining = after_nl;
+            continue;
+        }
+        if rest.starts_with(char::is_whitespace) {
+            chunks.push(window.to_owned());
+            remaining = rest.trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
+            continue;
+        }
+        if let Some(nl_pos) = window.rfind('\n')
+            && nl_pos > 0
+        {
+            let head = &window[..nl_pos];
+            chunks.push(head.strip_suffix('\r').unwrap_or(head).to_owned());
+            remaining = &remaining[nl_pos + 1..];
+            continue;
+        }
+        if let Some(ws_pos) = window.rfind(char::is_whitespace)
+            && ws_pos > 0
+        {
+            chunks.push(window[..ws_pos].to_owned());
+            remaining =
+                remaining[ws_pos..].trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
+            continue;
+        }
+
+        chunks.push(window.to_owned());
+        remaining = rest;
+    }
+
+    chunks
+}
+
 fn is_endpoint_unsupported(err: &Error) -> bool {
     matches!(
         err,
@@ -890,4 +1258,229 @@ pub struct ErrorContext {
     pub error: Arc<Error>,
     /// Originating [`ChatContext`], if the failure happened while handling a chat event.
     pub chat: Option<ChatContext>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot::Bot;
+    use crate::testing::{TestApp, TestMessage};
+
+    #[test]
+    fn test_split_text_chunks_and_confirm_tokens() {
+        assert_eq!(
+            split_text_chunks("line1\nline2\nline3", 6),
+            vec!["line1", "line2", "line3"]
+        );
+        assert_eq!(split_text_chunks("aaa bbb ccc", 7), vec!["aaa bbb", "ccc"]);
+        assert_eq!(
+            split_text_chunks("가나다라마바사", 3),
+            vec!["가나다", "라마바", "사"]
+        );
+        assert!(split_text_chunks("", 10).is_empty());
+
+        for yes in ["네", "예", "응", "ㅇ", "ㅇㅇ", "y", "YES", "Ok", "확인"] {
+            assert_eq!(parse_confirm_reply(yes), Some(true), "token={yes}");
+        }
+        for no in ["아니오", "아니요", "아니", "ㄴ", "ㄴㄴ", "n", "NO", "취소"] {
+            assert_eq!(parse_confirm_reply(no), Some(false), "token={no}");
+        }
+        assert_eq!(parse_confirm_reply("글쎄"), None);
+    }
+
+    #[test]
+    fn test_cycle_safe_recursive_cte_terminates_in_sqlite() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "ATTACH DATABASE ':memory:' AS db1;
+             CREATE TABLE db1.chat_logs (id INTEGER, chat_id INTEGER, prev_id INTEGER, message TEXT);
+             INSERT INTO db1.chat_logs VALUES (10, 2001, 20, 'a');
+             INSERT INTO db1.chat_logs VALUES (20, 2001, 10, 'b');",
+        )
+        .unwrap();
+
+        let prev_sql = r#"
+            WITH RECURSIVE ChatHistory AS (
+                SELECT *, 0 AS depth, ',' || CAST(id AS TEXT) || ',' AS visited
+                FROM db1.chat_logs
+                WHERE id = ? AND chat_id = ?
+                UNION ALL
+                SELECT c.*, h.depth + 1, h.visited || CAST(c.id AS TEXT) || ','
+                FROM db1.chat_logs c
+                JOIN ChatHistory h ON c.id = h.prev_id AND c.chat_id = h.chat_id
+                WHERE h.depth < ?
+                  AND h.prev_id IS NOT NULL
+                  AND h.prev_id != 0
+                  AND c.id IS NOT NULL
+                  AND instr(h.visited, ',' || CAST(c.id AS TEXT) || ',') = 0
+            )
+            SELECT id FROM ChatHistory WHERE depth = ? LIMIT 1;
+        "#;
+        // Depth 1 finds 20; depth 5 terminates cleanly without looping on 10 -> 20 -> 10!
+        let d1: Option<i64> = conn
+            .query_row(prev_sql, rusqlite::params![10, 2001, 5, 1], |r| r.get(0))
+            .ok();
+        let d5: Option<i64> = conn
+            .query_row(prev_sql, rusqlite::params![10, 2001, 5, 5], |r| r.get(0))
+            .ok();
+        assert_eq!(d1, Some(20));
+        assert_eq!(d5, None);
+    }
+
+    #[tokio::test]
+    async fn test_ask_self_echo_skip_ask_parsed_confirm_kv_and_chunks() -> Result<()> {
+        let bot = Bot::builder("127.0.0.1:3000")?
+            .in_memory_kv()?
+            .prefix("!")
+            .allow_self_commands(true)
+            .on_command("selfask", |ctx| async move {
+                let ans = ctx.ask("질문입니다", Duration::from_secs(2)).await?;
+                if let Some(a) = ans {
+                    ctx.reply(format!("ans={}", a.text())).await?;
+                }
+                Ok(())
+            })
+            .on_command("num", |ctx| async move {
+                let v: Option<u32> = ctx.ask_parsed("숫자?", Duration::from_secs(2)).await?;
+                ctx.reply(format!("num={v:?}")).await?;
+                Ok(())
+            })
+            .on_command("del", |ctx| async move {
+                let ok = ctx.confirm("삭제할까요?", Duration::from_secs(2)).await?;
+                ctx.reply(format!("confirm={ok:?}")).await?;
+                Ok(())
+            })
+            .on_command("filter", |ctx| async move {
+                let ans = ctx
+                    .ask_with_filter("코드 입력", Duration::from_secs(2), |m| {
+                        m.text().starts_with("CODE:")
+                    })
+                    .await?;
+                ctx.reply(format!("filtered={:?}", ans.map(|a| a.text().to_owned())))
+                    .await?;
+                Ok(())
+            })
+            .on_command("helpers", |ctx| async move {
+                ctx.room_kv().put_async("title", &"Dev").await?;
+                ctx.user_kv().put_async("score", &99u32).await?;
+                let admin = ctx.is_admin_async().await?;
+                let banned = ctx.is_banned_async().await?;
+                let title = ctx.room_kv().get_async::<String>("title").await?;
+                let score = ctx.user_kv().get_async::<u32>("score").await?;
+                ctx.reply_chunks(format!("{admin}|{banned}|{title:?}|{score:?}\nsecond"), 32)
+                    .await?;
+                Ok(())
+            });
+
+        let app = TestApp::new(bot).await?;
+        app.add_admin(1001)?;
+
+        // 1. Self-echo skip when bot account (999_999) triggers `ctx.ask` with allow_self_commands(true)
+        let h = app.spawn(
+            TestMessage::new("!selfask")
+                .from(999_999, "Bot")
+                .origin("WRITE"),
+        );
+        let p = app.wait_for_replies(1, Duration::from_secs(1)).await;
+        assert_eq!(p.texts(), vec!["질문입니다"]);
+        // Simulated Iris echo of the bot's own prompt must be skipped!
+        app.bot()
+            .handle_raw_event(
+                TestMessage::new("질문입니다")
+                    .from(999_999, "Bot")
+                    .origin("WRITE")
+                    .into_raw_event(101),
+            )
+            .await?;
+        // Real user answer arrives next
+        app.bot()
+            .handle_raw_event(
+                TestMessage::new("진짜답변")
+                    .from(999_999, "Bot")
+                    .origin("WRITE")
+                    .into_raw_event(102),
+            )
+            .await?;
+        h.await.unwrap()?;
+        let texts: Vec<String> = app
+            .server()
+            .drain_replies()
+            .into_iter()
+            .filter_map(|r| r.as_text().map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(texts, vec!["질문입니다", "ans=진짜답변"]);
+
+        // 2. ask_parsed::<u32>
+        let h2 = app.spawn(TestMessage::new("!num").from(1001, "Alice"));
+        app.wait_for_replies(1, Duration::from_secs(1)).await;
+        app.bot()
+            .handle_raw_event(
+                TestMessage::new(" 42 ")
+                    .from(1001, "Alice")
+                    .into_raw_event(103),
+            )
+            .await?;
+        h2.await.unwrap()?;
+        let texts2: Vec<String> = app
+            .server()
+            .drain_replies()
+            .into_iter()
+            .filter_map(|r| r.as_text().map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(texts2, vec!["숫자?", "num=Some(42)"]);
+
+        // 3. confirm (Korean affirmative)
+        let h3 = app.spawn(TestMessage::new("!del").from(1001, "Alice"));
+        app.wait_for_replies(1, Duration::from_secs(1)).await;
+        app.bot()
+            .handle_raw_event(
+                TestMessage::new("ㅇㅇ")
+                    .from(1001, "Alice")
+                    .into_raw_event(104),
+            )
+            .await?;
+        h3.await.unwrap()?;
+        let texts3: Vec<String> = app
+            .server()
+            .drain_replies()
+            .into_iter()
+            .filter_map(|r| r.as_text().map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(texts3, vec!["삭제할까요?", "confirm=Some(true)"]);
+
+        // 4. ask_with_filter skips non-matching messages and matches CODE:*
+        let h4 = app.spawn(TestMessage::new("!filter").from(1001, "Alice"));
+        app.wait_for_replies(1, Duration::from_secs(1)).await;
+        app.bot()
+            .handle_raw_event(
+                TestMessage::new("random")
+                    .from(1001, "Alice")
+                    .into_raw_event(105),
+            )
+            .await?;
+        app.bot()
+            .handle_raw_event(
+                TestMessage::new("CODE:777")
+                    .from(1001, "Alice")
+                    .into_raw_event(106),
+            )
+            .await?;
+        h4.await.unwrap()?;
+        let texts4: Vec<String> = app
+            .server()
+            .drain_replies()
+            .into_iter()
+            .filter_map(|r| r.as_text().map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(texts4, vec!["코드 입력", "filtered=Some(\"CODE:777\")"]);
+
+        // 5. room_kv / user_kv / is_admin_async / is_banned_async / reply_chunks
+        let replies = app.send_message("!helpers").await?;
+        assert_eq!(
+            replies.texts(),
+            vec!["true|false|Some(\"Dev\")|Some(99)", "second"]
+        );
+
+        Ok(())
+    }
 }

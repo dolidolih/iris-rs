@@ -126,6 +126,27 @@ impl Guard {
         }
     }
 
+    /// Create a two-phase stateful guard with separate read-only check and commit functions.
+    ///
+    /// In guard chains (e.g. router + command + subcommand), `check_fn` runs first for every
+    /// guard without side effects; `commit_fn` runs only after all checks return
+    /// [`GuardOutcome::Allow`].
+    pub fn staged<C, CFut, M>(name: impl Into<String>, check_fn: C, commit_fn: M) -> Self
+    where
+        C: Fn(ChatContext) -> CFut + Send + Sync + 'static,
+        CFut: Future<Output = Result<GuardOutcome>> + Send + 'static,
+        M: Fn(&ChatContext) -> Result<GuardOutcome> + Send + Sync + 'static,
+    {
+        Self {
+            name: name.into(),
+            check: Arc::new(move |ctx| {
+                let owned = ctx.clone();
+                Box::pin(check_fn(owned))
+            }),
+            commit: Some(Arc::new(commit_fn)),
+        }
+    }
+
     /// Mirrors `@has_param` in `irispy-client`: only runs if `ctx.message.has_param` is true.
     pub fn has_param() -> Self {
         Self::predicate("has_param", |ctx| {
@@ -329,12 +350,17 @@ impl Guard {
         by_room: bool,
         deny_msg: Option<String>,
     ) -> Self {
+        #[derive(Clone, Copy)]
+        struct CooldownEntry {
+            last_used: Instant,
+            last_msg_id: i64,
+        }
         struct CooldownState {
-            timestamps: HashMap<i64, Instant>,
+            entries: HashMap<i64, CooldownEntry>,
             last_prune: Instant,
         }
         let state = Arc::new(Mutex::new(CooldownState {
-            timestamps: HashMap::new(),
+            entries: HashMap::new(),
             last_prune: Instant::now(),
         }));
         let check_state = state.clone();
@@ -348,13 +374,18 @@ impl Guard {
             // such as `has_param` does not penalize the user).
             check: Arc::new(move |ctx| {
                 let key = if by_room { ctx.room.id } else { ctx.sender.id };
+                let msg_id = ctx.message.id;
                 let allowed = {
                     let st = check_state.lock().unwrap_or_else(|e| e.into_inner());
                     let now = Instant::now();
-                    !matches!(
-                        st.timestamps.get(&key),
-                        Some(&last) if now.duration_since(last) < duration
-                    )
+                    match st.entries.get(&key) {
+                        Some(entry) if now.duration_since(entry.last_used) < duration => {
+                            // Allow sibling handlers on the same router to execute for the exact
+                            // same incoming message without self-denying.
+                            msg_id != 0 && entry.last_msg_id == msg_id
+                        }
+                        _ => true,
+                    }
                 };
                 let deny_msg = check_deny.clone();
                 Box::pin(async move {
@@ -368,25 +399,115 @@ impl Guard {
             // Phase 2: atomically re-check, record timestamp, and periodically prune expired keys.
             commit: Some(Arc::new(move |ctx| {
                 let key = if by_room { ctx.room.id } else { ctx.sender.id };
+                let msg_id = ctx.message.id;
                 let mut st = commit_state.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
-                if let Some(&last) = st.timestamps.get(&key)
-                    && now.duration_since(last) < duration
+                if let Some(entry) = st.entries.get(&key)
+                    && now.duration_since(entry.last_used) < duration
                 {
+                    if msg_id != 0 && entry.last_msg_id == msg_id {
+                        return Ok(GuardOutcome::Allow);
+                    }
                     return Ok(GuardOutcome::Deny(commit_deny.clone()));
                 }
-                // Evict expired entries periodically to prevent unbounded memory growth.
-                if st.timestamps.len() >= 256
-                    && (st.timestamps.len() >= 4096
-                        || now.duration_since(st.last_prune) >= duration)
-                {
-                    st.timestamps
-                        .retain(|_, last| now.duration_since(*last) < duration);
+                // Evict expired entries periodically without causing an O(N) prune storm at high cardinality.
+                let prune_interval = if st.entries.len() >= 4096 {
+                    duration.clamp(Duration::from_secs(1), Duration::from_secs(5))
+                } else {
+                    duration.max(Duration::from_secs(1))
+                };
+                if st.entries.len() >= 256 && now.duration_since(st.last_prune) >= prune_interval {
+                    st.entries
+                        .retain(|_, entry| now.duration_since(entry.last_used) < duration);
                     st.last_prune = now;
                 }
-                st.timestamps.insert(key, now);
+                st.entries.insert(
+                    key,
+                    CooldownEntry {
+                        last_used: now,
+                        last_msg_id: msg_id,
+                    },
+                );
                 Ok(GuardOutcome::Allow)
             })),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::bot::Bot;
+    use crate::command::{Command, Router};
+    use crate::testing::{TestApp, TestMessage};
+
+    #[tokio::test]
+    async fn test_guard_staged_and_shared_router_cooldown_same_msg_id() -> Result<()> {
+        let commits = Arc::new(AtomicUsize::new(0));
+        let commits_c = commits.clone();
+        let staged = Guard::staged(
+            "quota",
+            |_ctx| async { Ok(GuardOutcome::Allow) },
+            move |_ctx| {
+                commits_c.fetch_add(1, Ordering::Relaxed);
+                Ok(GuardOutcome::Allow)
+            },
+        );
+
+        let event_hits = Arc::new(AtomicUsize::new(0));
+        let event_hits_c = event_hits.clone();
+        let router = Router::named("shared")
+            .guard(Guard::cooldown_per_user(Duration::from_secs(60)))
+            .on_event(crate::models::EventKind::Message, move |_ctx| {
+                let hits = event_hits_c.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+            })
+            .on_command("ping", |ctx| async move {
+                ctx.reply("pong").await?;
+                Ok(())
+            });
+
+        let bot = Bot::builder("127.0.0.1:3000")?
+            .in_memory_kv()?
+            .prefix("!")
+            .merge(router)
+            .command(
+                Command::new("staged", |ctx| async move {
+                    ctx.reply(ctx.require_param()?).await?;
+                    Ok(())
+                })
+                .guard(staged)
+                .guard(Guard::has_param()),
+            );
+
+        let app = TestApp::new(bot).await?;
+
+        // Staged guard must NOT commit when a later guard denies.
+        assert!(app.send_message("!staged").await?.is_empty());
+        assert_eq!(commits.load(Ordering::Relaxed), 0);
+        assert_eq!(app.send_message("!staged ok").await?.texts(), vec!["ok"]);
+        assert_eq!(commits.load(Ordering::Relaxed), 1);
+
+        // Shared router cooldown must allow both on_message and on_command on the SAME message ID,
+        // then block the NEXT message (different ID) within the cooldown window.
+        let before_hits = event_hits.load(Ordering::Relaxed);
+        let first = app
+            .send(TestMessage::new("!ping").from(2002, "Bob").id(5001))
+            .await?;
+        assert_eq!(first.texts(), vec!["pong"]);
+        assert_eq!(event_hits.load(Ordering::Relaxed), before_hits + 1);
+
+        let second = app
+            .send(TestMessage::new("!ping").from(2002, "Bob").id(5002))
+            .await?;
+        assert!(second.is_empty());
+        assert_eq!(event_hits.load(Ordering::Relaxed), before_hits + 1);
+
+        Ok(())
     }
 }

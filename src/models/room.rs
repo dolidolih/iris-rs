@@ -51,7 +51,14 @@ impl Room {
                             .and_then(|v| v.clone());
                         Ok(rt)
                     }
-                    Err(_) => Err(()),
+                    Err(err) => {
+                        tracing::debug!(
+                            room_id = self.id,
+                            %err,
+                            "Room::room_type query failed; will retry on next call"
+                        );
+                        Err(())
+                    }
                 }
             })
             .await
