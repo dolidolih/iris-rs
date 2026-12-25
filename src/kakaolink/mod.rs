@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use reqwest::Client;
-use reqwest::cookie::Jar;
+use reqwest::cookie::{CookieStore, Jar};
 use reqwest::header::{HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -125,17 +125,18 @@ impl KakaoLinkSendRequest {
 
 struct SessionState {
     client: Client,
+    jar: Arc<Jar>,
 }
 
 impl SessionState {
     fn fresh(kakaotalk_version: &str) -> std::result::Result<Self, KakaoLinkError> {
         let jar = Arc::new(Jar::default());
         let client = Client::builder()
-            .cookie_provider(jar)
+            .cookie_provider(Arc::clone(&jar))
             .default_headers(web_headers(kakaotalk_version)?)
             .timeout(Duration::from_secs(30))
             .build()?;
-        Ok(Self { client })
+        Ok(Self { client, jar })
     }
 }
 
@@ -475,9 +476,12 @@ impl KakaoLink {
         let tgt_token = self.get_tgt_token(&session.client, &authorization).await?;
         self.submit_tgt_token(&session.client, &tgt_token).await?;
 
-        if !self.check_authorized(&session.client).await? {
+        // Verify that `e.kakao.com` issued `.kakao.com` auth cookies (e.g. `_kawlt`, `_karmt`)
+        // visible to `sharer.kakao.com`. Note: Kakao removed `e.kakao.com/api/v1/users/me` (404),
+        // so cookie issuance is both faster and reliable.
+        if !has_kakao_session_cookies(&session.jar) {
             return Err(KakaoLinkError::Login(
-                "users/me check did not return VALID after TGT submission".into(),
+                "e.kakao.com did not issue Kakao session cookies after TGT submission".into(),
             ));
         }
         Ok(())
@@ -623,21 +627,6 @@ impl KakaoLink {
             )));
         }
         Ok(())
-    }
-
-    async fn check_authorized(&self, client: &Client) -> std::result::Result<bool, KakaoLinkError> {
-        let res = client
-            .get("https://e.kakao.com/api/v1/users/me")
-            .header(REFERER, HeaderValue::from_static("https://e.kakao.com/"))
-            .send()
-            .await?;
-        if !res.status().is_success() {
-            return Ok(false);
-        }
-        let Ok(body) = res.json::<Value>().await else {
-            return Ok(false);
-        };
-        Ok(body["result"]["status"].as_str() == Some("VALID"))
     }
 
     async fn submit_tgt_token(
@@ -845,6 +834,25 @@ fn web_headers(kakaotalk_version: &str) -> std::result::Result<HeaderMap, KakaoL
         HeaderValue::from_static("com.kakao.talk"),
     );
     Ok(headers)
+}
+
+fn has_kakao_session_cookies(jar: &Jar) -> bool {
+    let Ok(sharer_url) = url::Url::parse("https://sharer.kakao.com/picker/link") else {
+        return false;
+    };
+    let Some(header) = jar.cookies(&sharer_url) else {
+        return false;
+    };
+    let Ok(raw) = header.to_str() else {
+        return false;
+    };
+    raw.split(';').any(|pair| {
+        let Some((name, value)) = pair.trim().split_once('=') else {
+            return false;
+        };
+        matches!(name.trim(), "_kawlt" | "_karmt" | "_kawltea" | "_karmtea")
+            && !value.trim().is_empty()
+    })
 }
 
 pub(crate) fn extract_between<'a>(haystack: &'a str, start: &str, end: &str) -> Option<&'a str> {
@@ -1333,5 +1341,27 @@ mod tests {
                 .to_string()
                 .contains("iris-rs kakaolink config <app_key> <origin>")
         );
+    }
+
+    #[test]
+    fn test_has_kakao_session_cookies() {
+        let jar = Jar::default();
+        assert!(!has_kakao_session_cookies(&jar));
+
+        let e_url = url::Url::parse("https://e.kakao.com/").unwrap();
+        // Unrelated cookie does not count as Kakao auth session.
+        jar.add_cookie_str("foo=bar; Path=/; Domain=.kakao.com; Secure", &e_url);
+        assert!(!has_kakao_session_cookies(&jar));
+
+        // Empty value does not count.
+        jar.add_cookie_str("_kawlt=; Path=/; Domain=.kakao.com; Secure", &e_url);
+        assert!(!has_kakao_session_cookies(&jar));
+
+        // Valid `.kakao.com` auth cookie issued by `e.kakao.com` is visible to `sharer.kakao.com`.
+        jar.add_cookie_str(
+            "_kawlt=token123; Path=/; Domain=.kakao.com; Secure; HttpOnly",
+            &e_url,
+        );
+        assert!(has_kakao_session_cookies(&jar));
     }
 }
